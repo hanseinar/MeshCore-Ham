@@ -18,11 +18,14 @@ jobs:
           cmake --build build/ham -j
           ctest --test-dir build/ham --output-on-failure
 
-  unit-tests-pio:
+  upstream-tests-pio:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Setup Build Environment
         uses: ./.github/actions/setup-build-environment
-      - name: Run upstream and ham unit tests (PlatformIO)
-        run: pio test -e native -e native_ham -vv
+      # Ham tests need real SHA-256 (rweather Crypto), which is Arduino-only in
+      # PlatformIO, so they run in the CMake job. This job checks that the
+      # upstream native tests still pass on the ham branch.
+      - name: Run upstream unit tests (PlatformIO)
+        run: pio test -e native -e native_kiss_modem -vv
