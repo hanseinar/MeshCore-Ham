@@ -29,7 +29,9 @@ list(FILTER ED25519_SRC EXCLUDE REGEX ".*/seed\\.c$")
 add_library(ham_core STATIC
   ${ED25519_SRC}
   ${CRYPTO}/Crypto.cpp ${CRYPTO}/Hash.cpp ${CRYPTO}/SHA256.cpp
-  ${ROOT}/src/helpers/ham/HamCrypto.cpp)
+  ${ROOT}/src/helpers/ham/HamCrypto.cpp
+  ${ROOT}/src/helpers/ham/HamCallsign.cpp
+  ${ROOT}/src/helpers/ham/HamRegion.cpp)
 target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRYPTO})
 
 enable_testing()
