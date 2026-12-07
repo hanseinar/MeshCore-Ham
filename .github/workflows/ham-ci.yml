@@ -1,0 +1,28 @@
+name: Ham mode CI
+
+on:
+  push:
+    branches: [ham]
+  pull_request:
+    branches: [ham]
+  workflow_dispatch:
+
+jobs:
+  unit-tests-cmake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run ham unit tests (CMake, real SHA-256)
+        run: |
+          cmake -S test/ham_cmake -B build/ham -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/ham -j
+          ctest --test-dir build/ham --output-on-failure
+
+  unit-tests-pio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+      - name: Run upstream and ham unit tests (PlatformIO)
+        run: pio test -e native -e native_ham -vv

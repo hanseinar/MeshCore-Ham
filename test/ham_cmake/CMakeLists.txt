@@ -1,0 +1,43 @@
+# Host build of the amateur-mode unit tests without PlatformIO.
+# Same sources as [env:native_ham] in platformio.ini, with real SHA-256
+# (rweather Crypto) and googletest 1.17.0 fetched from GitHub.
+#
+#   cmake -S test/ham_cmake -B build/ham && cmake --build build/ham -j && ctest --test-dir build/ham --output-on-failure
+cmake_minimum_required(VERSION 3.16)
+project(meshcore_ham_tests CXX C)
+set(CMAKE_CXX_STANDARD 17)
+
+include(FetchContent)
+FetchContent_Declare(googletest
+  GIT_REPOSITORY https://github.com/google/googletest.git
+  GIT_TAG v1.17.0)
+FetchContent_Declare(rweather
+  GIT_REPOSITORY https://github.com/rweather/arduinolibs.git
+  GIT_TAG 37a76b8f7516568e1c575b6dc9268da1ccaac6b6)
+FetchContent_MakeAvailable(googletest)
+FetchContent_GetProperties(rweather)
+if(NOT rweather_POPULATED)
+  FetchContent_Populate(rweather)
+endif()
+
+set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+set(CRYPTO ${rweather_SOURCE_DIR}/libraries/Crypto)
+
+file(GLOB ED25519_SRC ${ROOT}/lib/ed25519/*.c)
+list(FILTER ED25519_SRC EXCLUDE REGEX ".*/seed\\.c$")
+
+add_library(ham_core STATIC
+  ${ED25519_SRC}
+  ${CRYPTO}/Crypto.cpp ${CRYPTO}/Hash.cpp ${CRYPTO}/SHA256.cpp
+  ${ROOT}/src/helpers/ham/HamCrypto.cpp)
+target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRYPTO})
+
+enable_testing()
+file(GLOB HAM_TEST_DIRS LIST_DIRECTORIES true ${ROOT}/test/test_ham_*)
+foreach(dir ${HAM_TEST_DIRS})
+  get_filename_component(name ${dir} NAME)
+  file(GLOB src ${dir}/*.cpp)
+  add_executable(${name} ${src})
+  target_link_libraries(${name} ham_core GTest::gtest_main)
+  add_test(NAME ${name} COMMAND ${name})
+endforeach()
