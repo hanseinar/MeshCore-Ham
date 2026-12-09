@@ -172,6 +172,13 @@ bool Dispatcher::hamFitsFrame(const Packet* pkt, int extra_path_bytes) const {
   if (ham_stn_len == 0) return false;
   return pkt->getFrameLengthWith(ham_stn_len) + extra_path_bytes <= MAX_TRANS_UNIT;
 }
+
+int Dispatcher::hamWriteOwnFrame(Packet* pkt, uint8_t raw[]) {
+  if (ham_stn_len == 0 || pkt->getFrameLengthWith(ham_stn_len) > MAX_TRANS_UNIT) return 0;
+  memcpy(pkt->stn, ham_stn, ham_stn_len);
+  pkt->stn_len = ham_stn_len;
+  return pkt->writeTo(raw);
+}
 #else
 bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
   int i = 0;

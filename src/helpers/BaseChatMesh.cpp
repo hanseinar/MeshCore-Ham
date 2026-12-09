@@ -1,6 +1,9 @@
 #include <helpers/BaseChatMesh.h>
 #include <Utils.h>
 #include <helpers/UTF8Helpers.h>
+#ifdef HAM_MODE
+  #include <helpers/ham/HamCompanion.h>
+#endif
 
 #ifndef SERVER_RESPONSE_DELAY
   #define SERVER_RESPONSE_DELAY   300
@@ -464,11 +467,21 @@ mesh::Packet* BaseChatMesh::composeMsgPacket(const ContactInfo& recipient, uint3
   int text_len = strlen(text);
   if (text_len > MAX_TEXT_LEN) return NULL;
   if (attempt > 3 && text_len > MAX_TEXT_LEN-2) return NULL;
+#ifdef HAM_MODE
+  // spec 1.6: the OP block takes payload room. With a long callsign (11 chars, OP 12 bytes)
+  // a full MAX_TEXT_LEN text no longer fits, so the text is cut (at a UTF-8 boundary).
+  text_len = (int) mesh::ham::utf8CutLen(text, text_len, mesh::ham::maxDmTextBytes(ham_stn_len, attempt > 3));
+#endif
 
   uint8_t temp[5+MAX_TEXT_LEN+1];
   memcpy(temp, &timestamp, 4);   // mostly an extra blob to help make packet_hash unique
   temp[4] = (attempt & 3);
+#ifdef HAM_MODE
+  memcpy(&temp[5], text, text_len);
+  temp[5 + text_len] = 0;
+#else
   memcpy(&temp[5], text, text_len + 1);
+#endif
 
   // calc expected ACK reply
   mesh::Utils::sha256((uint8_t *)&expected_ack, 4, temp, 5 + text_len, self_id.pub_key, PUB_KEY_SIZE);
@@ -624,6 +637,13 @@ int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, 
     uint8_t temp[24];
     uint32_t now = getRTCClock()->getCurrentTimeUnique();
     memcpy(temp, &now, 4);   // mostly an extra blob to help make packet_hash unique
+#ifdef HAM_MODE
+    // spec 4.2, 6.4: login without password. The app's password is dropped here and never
+    // sent on air; the type field 0x00 follows the timestamp. Login is by key (ACL) only.
+    (void) password;
+    temp[4] = HAM_ANON_LOGIN;
+    tlen = 5;
+#else
     if (recipient.type == ADV_TYPE_ROOM) {
       memcpy(&temp[4], &recipient.sync_since, 4);
       int len = strlen(password); if (len > 15) len = 15;  // max 15 chars currently
@@ -634,6 +654,7 @@ int BaseChatMesh::sendLogin(const ContactInfo& recipient, const char* password, 
       memcpy(&temp[4], password, len);
       tlen = 4 + len;
     }
+#endif
 
     pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, recipient.id, recipient.getSharedSecret(self_id), temp, tlen);
   }
@@ -658,7 +679,14 @@ int BaseChatMesh::sendAnonReq(const ContactInfo& recipient, const uint8_t* data,
     uint8_t temp[MAX_PACKET_PAYLOAD];
     tag = getRTCClock()->getCurrentTimeUnique();
     memcpy(temp, &tag, 4);   // tag to match later (also extra blob to help make packet_hash unique)
+#ifdef HAM_MODE
+    // spec 6.4: explicit type field, never password text (a login becomes the single byte 0x00)
+    size_t n = mesh::ham::translateAnonReq(data, len, &temp[4], sizeof(temp) - 4);
+    if (n == 0) return MSG_SEND_FAILED;
+    len = (uint8_t) n;
+#else
     memcpy(&temp[4], data, len);
+#endif
 
     pkt = createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, recipient.id, recipient.getSharedSecret(self_id), temp, 4 + len);
   }

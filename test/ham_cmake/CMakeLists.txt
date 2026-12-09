@@ -35,6 +35,7 @@ add_library(ham_core STATIC
   ${ROOT}/src/helpers/ham/HamCallsign.cpp
   ${ROOT}/src/helpers/ham/HamRegion.cpp
   ${ROOT}/src/helpers/ham/HamPolicy.cpp
+  ${ROOT}/src/helpers/ham/HamCompanion.cpp
   ${ROOT}/src/Packet.cpp
   ${ROOT}/src/Dispatcher.cpp
   ${ROOT}/src/Mesh.cpp
@@ -49,12 +50,26 @@ target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRY
   ${CMAKE_CURRENT_BINARY_DIR}/stream_mock)
 target_compile_definitions(ham_core PUBLIC HAM_MODE=1)
 
+# BaseChatMesh (companion side, M4). Needs Arduino.h: arduino_shim/ wraps the native mock
+# (millis/delay) and adds stdio/ltoa. Its own directory, so the other mocks (fake SHA256.h etc.)
+# cannot shadow real headers. Without MAX_GROUP_CHANNELS, so base64 is not needed.
+add_library(ham_chat STATIC
+  ${ROOT}/src/helpers/BaseChatMesh.cpp
+  ${ROOT}/src/helpers/AdvertDataHelpers.cpp
+  ${ROOT}/src/helpers/TxtDataHelpers.cpp)
+target_include_directories(ham_chat PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/arduino_shim)
+target_link_libraries(ham_chat PUBLIC ham_core)
+
 enable_testing()
 file(GLOB HAM_TEST_DIRS LIST_DIRECTORIES true ${ROOT}/test/test_ham_*)
 foreach(dir ${HAM_TEST_DIRS})
   get_filename_component(name ${dir} NAME)
   file(GLOB src ${dir}/*.cpp)
   add_executable(${name} ${src})
-  target_link_libraries(${name} ham_core GTest::gtest_main)
+  if(name STREQUAL "test_ham_chat")
+    target_link_libraries(${name} ham_chat GTest::gtest_main)
+  else()
+    target_link_libraries(${name} ham_core GTest::gtest_main)
+  endif()
   add_test(NAME ${name} COMMAND ${name})
 endforeach()

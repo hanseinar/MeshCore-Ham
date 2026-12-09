@@ -237,6 +237,15 @@ public:
    */
   bool hamFitsFrame(const Packet* pkt, int extra_path_bytes = 0) const;
 
+  /**
+   * \brief  Write a packet we made ourselves to 'raw' as it would go on air, with our own
+   *         STN (spec 1.5). For packets handed to the app instead of the radio, e.g. the
+   *         companion's export of its own advert: without STN the frame would fail the
+   *         receive filter when imported elsewhere.
+   * \returns frame length, or 0 without a callsign or if the frame would exceed MAX_TRANS_UNIT
+   */
+  int hamWriteOwnFrame(Packet* pkt, uint8_t raw[]);
+
   uint32_t getNumHamRxRejected() const { return n_ham_rx_rejected; }
   uint32_t getNumHamTxTooLong() const { return n_ham_tx_too_long; }
   uint32_t getNumHamTxNoStation() const { return n_ham_tx_no_stn; }
