@@ -21,6 +21,13 @@
   #define LORA_TX_POWER 20
 #endif
 
+#ifdef HAM_MODE
+  // default radio of the _ham builds must be inside the segment (the runtime check would
+  // otherwise block TX on a fresh node, spec 6.1)
+  static_assert(LORA_FREQ > 433.6 && LORA_FREQ < 434.0, "HAM_MODE: LORA_FREQ outside 433.6-434.0 MHz");
+  static_assert(LORA_BW <= 125.0, "HAM_MODE: LORA_BW over 125 kHz");
+#endif
+
 #ifndef ADVERT_NAME
   #define ADVERT_NAME "repeater"
 #endif
