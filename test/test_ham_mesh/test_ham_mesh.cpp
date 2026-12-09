@@ -1047,3 +1047,153 @@ TEST(HamMesh, DirectForwardTooLongWithLongerStnCounted) {
   EXPECT_EQ(r.radio.tx.size(), 0u);
   EXPECT_EQ(r.mesh.getNumHamFwdTooLong(), 1u);
 }
+
+// ---------- U14 in Mesh: HMAC failure lockout (spec 2.3) ----------
+
+// A TXT_MSG/REQ from A to B with a broken tag, unique per 'n' (different timestamp, so a new packet hash)
+static Bytes badTagFrame(Node& a, Node& b, uint8_t type, uint32_t n) {
+  Bytes d = hex("0000006500486569");
+  memcpy(d.data(), &n, 4);
+  Packet* p = a.mesh.createDatagram(type, b.id(), a.mesh.secretFor(b.id()), d.data(), d.size());
+  EXPECT_NE(p, nullptr);
+  uint8_t op = p->getHamOpLen();
+  p->payload[op + 2] ^= 0xFF;   // break the tag
+  uint8_t raw[MAX_TRANS_UNIT]; int len = a.mesh.hamWriteOwnFrame(p, raw);   // with A's STN
+  EXPECT_GT(len, 0);
+  a.mesh.releasePacket(p);
+  return Bytes(raw, raw + len);
+}
+static Bytes goodFrame(Node& a, Node& b, uint8_t type, uint32_t n) {
+  Bytes d = hex("0000006500486569");
+  memcpy(d.data(), &n, 4);
+  Packet* p = a.mesh.createDatagram(type, b.id(), a.mesh.secretFor(b.id()), d.data(), d.size());
+  EXPECT_NE(p, nullptr);
+  uint8_t raw[MAX_TRANS_UNIT]; int len = a.mesh.hamWriteOwnFrame(p, raw);
+  EXPECT_GT(len, 0);
+  a.mesh.releasePacket(p);
+  return Bytes(raw, raw + len);
+}
+static void feed(Node& n, const Bytes& f, int steps = 50) {
+  n.radio.rx.push_back(f);
+  for (int i = 0; i < steps; i++) n.step();
+}
+
+TEST(HamMesh, U14_PrefixBlockedAfterTenFailuresAndStillForwarded) {
+  Node a(SEED_A, "LA8DKA"), b(SEED_B, "LB1XX"), c(SEED_C, "LC1ABC");
+  a.mesh.addContact(b.id()); b.mesh.addContact(a.id());
+  c.mesh.addContact(b.id()); b.mesh.addContact(c.id());
+  ASSERT_NE(a.id().pub_key[0], c.id().pub_key[0]);
+  b.mesh.forward = true;
+
+  for (uint32_t i = 1; i <= 9; i++) feed(b, badTagFrame(a, b, PAYLOAD_TYPE_TXT_MSG, i));
+  EXPECT_EQ(b.mesh.getNumHamAuthFail(), 9u);
+  feed(b, goodFrame(a, b, PAYLOAD_TYPE_TXT_MSG, 100));
+  ASSERT_EQ(b.mesh.peer_rx.size(), 1u);              // 9 failures: not blocked yet
+
+  feed(b, badTagFrame(a, b, PAYLOAD_TYPE_TXT_MSG, 10));
+  EXPECT_EQ(b.mesh.getNumHamAuthFail(), 10u);
+  EXPECT_EQ(b.mesh.getHamAuthLimiter().getNumPrefixBlocks(), 1u);
+
+  size_t tx_before = b.radio.tx.size();
+  feed(b, goodFrame(a, b, PAYLOAD_TYPE_TXT_MSG, 101));   // valid, but A's prefix is blocked
+  EXPECT_EQ(b.mesh.peer_rx.size(), 1u);
+  EXPECT_EQ(b.mesh.getHamAuthLimiter().getNumIgnored(), 1u);
+  EXPECT_EQ(b.mesh.getNumHamAuthFail(), 10u);         // not checked, so not a new failure
+  EXPECT_EQ(b.radio.tx.size(), tx_before + 1);        // spec 2.3: forwarded as usual
+
+  feed(b, goodFrame(c, b, PAYLOAD_TYPE_TXT_MSG, 102));   // other sender prefix: delivered
+  EXPECT_EQ(b.mesh.peer_rx.size(), 2u);
+
+  b.clock.t += HAM_AUTH_BLOCK_MS;                     // 10 minutes later
+  feed(b, goodFrame(a, b, PAYLOAD_TYPE_TXT_MSG, 103));
+  EXPECT_EQ(b.mesh.peer_rx.size(), 3u);
+}
+
+TEST(HamMesh, U14_BlockedAnonReqSkipsKeyExchange) {
+  Node b(SEED_B, "LB1XX");
+  Bytes op = block("LA8DKA");
+  Bytes zero_key(32, 0);
+  // 10 ANON_REQs with a wrong tag, all with first key byte 0x07 (valid points or not, all fail)
+  for (int i = 0; i < 10; i++) {
+    Bytes pub(32, (uint8_t)(0x20 + i)); pub[0] = 0x07;
+    feed(b, anonFrame(op, b.mesh.self_id.pub_key[0], pub, zero_key));
+  }
+  EXPECT_EQ(b.mesh.getHamAuthLimiter().getNumPrefixBlocks(), 1u);
+  uint32_t bad = b.mesh.getNumHamBadKey(), fail = b.mesh.getNumHamAuthFail();
+  EXPECT_EQ(bad + fail, 10u);
+  // an invalid key with the blocked prefix is not even checked
+  Bytes pub = hex("0700000000000000000000000000000000000000000000000000000000000000");
+  feed(b, anonFrame(op, b.mesh.self_id.pub_key[0], pub, zero_key));
+  EXPECT_EQ(b.mesh.getNumHamBadKey(), bad);
+  EXPECT_EQ(b.mesh.getHamAuthLimiter().getNumIgnored(), 1u);
+}
+
+struct PauseProbe : public TestMesh {
+  using TestMesh::TestMesh;
+  bool cover_text = false;
+  std::vector<std::pair<uint8_t, uint8_t>> events;
+  bool hamAuthPauseCoversText() const override { return cover_text; }
+  void onHamAuthEvent(uint8_t ev, uint8_t prefix) override { events.push_back({ev, prefix}); }
+};
+
+TEST(HamMesh, U14_GlobalPauseCoversRequestsNotOtherTypes) {
+  for (bool cover_text : {false, true}) {
+    Node a(SEED_A, "LA8DKA");
+    FakeClock clock; FakeRadio radio; FixedRTC rtc; SeqRNG rng;
+    StaticPoolPacketManager mgr{16}; SimpleMeshTables tables;
+    PauseProbe b(radio, clock, rng, rtc, mgr, tables);
+    rng.push(hex(SEED_B)); b.self_id = LocalIdentity(&rng); b.begin();
+    ASSERT_TRUE(b.setHamStation(cs("LB1XX")));
+    b.cover_text = cover_text;
+    b.addContact(a.id()); a.mesh.addContact(Identity(b.self_id.pub_key));
+    Node bn_view(SEED_B, NULL);   // only used as the 'dest' identity for A's packets
+    auto step = [&]() { clock.t += 5; b.loop(); };
+    auto put = [&](const Bytes& f) { radio.rx.push_back(f); for (int i = 0; i < 50; i++) step(); };
+
+    // 31 failures from 31 different prefixes (no prefix block), via ANON_REQ with a wrong tag
+    Bytes op = block("LA8DKA"), zero_key(32, 0);
+    for (int i = 0; i < 31; i++) {
+      Bytes pub(32, 0x33); pub[0] = (uint8_t)(0x80 + i); pub[1] = (uint8_t)i;
+      put(anonFrame(op, b.self_id.pub_key[0], pub, zero_key));
+    }
+    EXPECT_EQ(b.getHamAuthLimiter().getNumGlobalPauses(), 1u);
+    EXPECT_EQ(b.getHamAuthLimiter().getNumPrefixBlocks(), 0u);
+    ASSERT_EQ(b.events.size(), 1u);
+    EXPECT_EQ(b.events[0].first, ham::AUTH_EVENT_GLOBAL_PAUSE);
+
+    // during the pause: REQ and ANON_REQ ignored, TXT_MSG only when the node says so, RESPONSE checked
+    put(goodFrame(a, bn_view, PAYLOAD_TYPE_REQ, 200));
+    Bytes d = hex("0000006500");
+    Packet* p = a.mesh.createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, a.mesh.self_id, Identity(b.self_id.pub_key),
+                                          a.mesh.secretFor(Identity(b.self_id.pub_key)), d.data(), d.size());
+    ASSERT_NE(p, nullptr);
+    uint8_t raw[MAX_TRANS_UNIT]; int len = a.mesh.hamWriteOwnFrame(p, raw); a.mesh.releasePacket(p);
+    put(Bytes(raw, raw + len));
+    EXPECT_EQ(b.anon_rx.size(), 0u);
+    put(goodFrame(a, bn_view, PAYLOAD_TYPE_TXT_MSG, 201));
+    put(goodFrame(a, bn_view, PAYLOAD_TYPE_RESPONSE, 202));
+    size_t expect = cover_text ? 1u : 2u;   // RESPONSE always, TXT_MSG unless covered
+    ASSERT_EQ(b.peer_rx.size(), expect) << cover_text;
+    EXPECT_EQ(b.peer_rx.back().type, PAYLOAD_TYPE_RESPONSE);
+    EXPECT_EQ(b.getHamAuthLimiter().getNumIgnored(), cover_text ? 3u : 2u);
+
+    // after 10 minutes: requests are checked again
+    clock.t += HAM_AUTH_BLOCK_MS;
+    put(goodFrame(a, bn_view, PAYLOAD_TYPE_REQ, 203));
+    EXPECT_EQ(b.peer_rx.size(), expect + 1);
+    EXPECT_EQ(b.peer_rx.back().type, PAYLOAD_TYPE_REQ);
+  }
+}
+
+TEST(HamMesh, U14_ThirtyFailuresNoPause) {
+  Node a(SEED_A, "LA8DKA"), b(SEED_B, "LB1XX");
+  a.mesh.addContact(b.id()); b.mesh.addContact(a.id());
+  Bytes op = block("LA8DKA"), zero_key(32, 0);
+  for (int i = 0; i < 30; i++) {
+    Bytes pub(32, 0x44); pub[0] = (uint8_t)(0x80 + i);
+    feed(b, anonFrame(op, b.mesh.self_id.pub_key[0], pub, zero_key));
+  }
+  EXPECT_EQ(b.mesh.getHamAuthLimiter().getNumGlobalPauses(), 0u);
+  feed(b, goodFrame(a, b, PAYLOAD_TYPE_REQ, 300));
+  EXPECT_EQ(b.mesh.peer_rx.size(), 1u);
+}

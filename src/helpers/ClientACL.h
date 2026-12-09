@@ -22,6 +22,10 @@ struct ClientInfo {
   uint32_t last_req_timestamp;
   uint32_t last_activity;    // by OUR clock    (transient)
   bool shared_login;         // logged in with a guest or read-only password, never saved (transient)
+#ifdef HAM_MODE
+  uint32_t ham_cli_hash;     // spec 4.4: hash of the last executed admin command text (transient, RAM)
+  bool ham_cli_hash_valid;   // false until a command has been executed since start-up
+#endif
   union  {
     struct {
       uint32_t sync_since;  // sync messages SINCE this timestamp (by OUR clock)

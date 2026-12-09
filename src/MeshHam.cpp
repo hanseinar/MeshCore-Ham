@@ -267,6 +267,28 @@ void Mesh::hamControlRecv(const Packet* pkt) {
   onControlDataRecv(&tmp);
 }
 
+// Spec 2.3, HMAC failure lockout. 'prefix' is the 1-byte sender address (src, or the first byte
+// of the public key in ANON_REQ). Called before any HMAC or ECDH work.
+bool Mesh::hamAuthIgnored(uint8_t type, uint8_t prefix) {
+  uint32_t now = _ms->getMillis();
+  bool covered = type == PAYLOAD_TYPE_REQ || type == PAYLOAD_TYPE_ANON_REQ
+              || (type == PAYLOAD_TYPE_TXT_MSG && hamAuthPauseCoversText());
+  if (ham_auth.prefixBlocked(prefix, now) || (covered && ham_auth.globalPaused(now))) {
+    ham_auth.noteIgnored();
+    return true;
+  }
+  return false;
+}
+
+void Mesh::hamAuthFailed(uint8_t prefix, bool count_auth_fail) {
+  if (count_auth_fail) n_ham_auth_fail++;
+  uint8_t ev = ham_auth.recordFail(prefix, _ms->getMillis());
+  if (ev != ham::AUTH_EVENT_NONE) {
+    MESH_DEBUG_PRINTLN("%s HMAC lockout: events=%u prefix=%02X", getLogDateTime(), (uint32_t)ev, (uint32_t)prefix);
+    onHamAuthEvent(ev, prefix);
+  }
+}
+
 DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
   const uint8_t op = pkt->getHamOpLen();
   if (op == 0) return ACTION_RELEASE;   // cannot happen after Packet::readFrom(), but never trust it
@@ -372,7 +394,9 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
         uint8_t dest_hash = pkt->payload[op];
         uint8_t src_hash = pkt->payload[op + 1];
 
-        if (self_id.isHashMatch(&dest_hash)) {
+        if (self_id.isHashMatch(&dest_hash) && hamAuthIgnored(pkt->getPayloadType(), src_hash)) {
+          // spec 2.3 lockout: not checked, not processed, forwarded as usual
+        } else if (self_id.isHashMatch(&dest_hash)) {
           // scan contacts DB, for all matching hashes of 'src_hash' (max 4 matches supported ATM)
           int num = searchPeersByHash(&src_hash);
           bool found = false;
@@ -422,7 +446,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
           if (found) {
             pkt->markDoNotRetransmit();  // packet was for this node, so don't retransmit
           } else {
-            if (num > 0) n_ham_auth_fail++;   // spec 2.3: not processed, forwarded as usual
+            if (num > 0) hamAuthFailed(src_hash);   // spec 2.3: not processed, forwarded as usual
             MESH_DEBUG_PRINTLN("%s recv matches no peers, src_hash=%02X", getLogDateTime(), (uint32_t)src_hash);
           }
         }
@@ -439,12 +463,15 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
       } else if (!_tables->wasSeen(pkt)) {
         _tables->markSeen(pkt);
         uint8_t dest_hash = pkt->payload[op];
-        if (self_id.isHashMatch(&dest_hash)) {
+        if (self_id.isHashMatch(&dest_hash) && hamAuthIgnored(PAYLOAD_TYPE_ANON_REQ, pkt->payload[key_ofs])) {
+          // spec 2.3 lockout: checked before the ECDH, so a flood of requests costs little
+        } else if (self_id.isHashMatch(&dest_hash)) {
           Identity sender(&pkt->payload[key_ofs]);
 
           uint8_t secret[PUB_KEY_SIZE];
           if (!self_id.calcHamSharedSecret(secret, sender.pub_key)) {   // spec 1a.2 validation
             n_ham_bad_key++;
+            hamAuthFailed(sender.pub_key[0], false);   // counts towards the lockout (spec 2.3), not as auth fail
             MESH_DEBUG_PRINTLN("%s Mesh::onRecvPacket(): ANON_REQ with invalid public key", getLogDateTime());
           } else {
             uint8_t k[HAM_KEY_SIZE];
@@ -458,7 +485,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
               onAnonDataRecv(pkt, secret, sender, data, len);
               pkt->markDoNotRetransmit();
             } else {
-              n_ham_auth_fail++;
+              hamAuthFailed(sender.pub_key[0]);
             }
           }
         }

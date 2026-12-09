@@ -1,6 +1,9 @@
 #pragma once
 
 #include <Dispatcher.h>
+#ifdef HAM_MODE
+#include <helpers/ham/HamAdmin.h>
+#endif
 
 namespace mesh {
 
@@ -40,6 +43,10 @@ class Mesh : public Dispatcher {
   uint32_t n_ham_fwd_too_long;   // not forwarded: new path entry + own STN exceeds 255 bytes (spec 1.3)
   uint32_t n_ham_auth_fail;      // addressed to us, known sender, but no HMAC matched (spec 2.3)
   uint32_t n_ham_bad_key;        // ANON_REQ with invalid public key or zero shared secret (spec 1a.2)
+  ham::AuthLimiter ham_auth;     // HMAC failure lockout per sender prefix and in total (spec 2.3)
+
+  bool hamAuthIgnored(uint8_t type, uint8_t prefix);
+  void hamAuthFailed(uint8_t prefix, bool count_auth_fail = true);
 
   Packet* hamNewPacket(uint8_t type, const uint8_t* op, uint8_t op_len, size_t body_len);
   Packet* hamCreateAck(const uint8_t* op, uint8_t op_len, const uint8_t* ack, uint8_t len);
@@ -51,6 +58,18 @@ protected:
   DispatcherAction onRecvPacket(Packet* pkt) override;
 
   virtual uint32_t getCADFailRetryDelay() const override;
+
+#ifdef HAM_MODE
+  /**
+   * \brief  Spec 2.3: while the total HMAC failure limit is passed, admin and request packets
+   *         (REQ, ANON_REQ) are not checked. A node that takes admin commands as TXT_MSG
+   *         (repeater) returns true, so TXT_MSG is paused too.
+   */
+  virtual bool hamAuthPauseCoversText() const { return false; }
+
+  /** \brief  Called when an HMAC failure blocked a sender prefix or started the total pause (ham::AuthEvent bits). */
+  virtual void onHamAuthEvent(uint8_t events, uint8_t prefix) { }
+#endif
 
   /**
    * \brief  Decide what to do with received packet, ie. discard, forward, or hold
@@ -201,6 +220,7 @@ public:
   uint32_t getNumHamFwdTooLong() const { return n_ham_fwd_too_long; }
   uint32_t getNumHamAuthFail() const { return n_ham_auth_fail; }
   uint32_t getNumHamBadKey() const { return n_ham_bad_key; }
+  ham::AuthLimiter& getHamAuthLimiter() { return ham_auth; }
 #endif
   RTCClock* getRTCClock() const { return _rtc; }
 

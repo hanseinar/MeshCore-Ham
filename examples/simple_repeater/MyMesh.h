@@ -30,6 +30,7 @@
   #endif
   #include <helpers/ham/HamCallsign.h>
   #include <helpers/ham/HamPolicy.h>
+  #include <helpers/ham/HamAdmin.h>
 #endif
 
 #include <helpers/AdvertDataHelpers.h>
@@ -132,6 +133,17 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void hamUpdateStation();      // callsign from node name -> STN, or silent (spec 3.2, 3.3)
   void hamApplyRadio(float freq, float bw, uint8_t sf, uint8_t cr);
   void formatHamStatus(char* reply);
+
+  // remote administration (spec 4.4, 2.4)
+  mesh::ham::AdminTsTable ham_admin_ts;   // last accepted admin timestamp per key, kept in flash
+  uint32_t n_ham_admin_rejected;          // admin commands rejected as replay (lower/equal timestamp)
+  uint32_t n_ham_admin_retry;             // retries: ACK only
+  uint32_t n_ham_admin_store_fail;        // flash write failed, command not executed
+  bool ham_admin_store_failed;            // set by hamCheckAdminCmd() for the current command
+  void hamLoadAdminTs();
+  bool hamSaveAdminTs();
+  mesh::ham::AdminVerdict hamCheckAdminCmd(ClientInfo* client, uint32_t ts, const char* text, size_t text_len);
+  void formatHamAuth(char* reply);
 #endif
 
   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
@@ -154,6 +166,8 @@ protected:
 
 #ifdef HAM_MODE
   bool hamTransmitAllowed() const override { return ham_radio_ok; }   // last guard before every TX
+  bool hamAuthPauseCoversText() const override { return true; }      // admin commands come as TXT_MSG
+  void onHamAuthEvent(uint8_t events, uint8_t prefix) override;
 #endif
 
   bool allowPacketForward(const mesh::Packet* packet) override;

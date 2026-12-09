@@ -114,7 +114,14 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
   // Key in ACL: its stored role. Unknown key: temporary guest entry, like a guest login today.
   (void) data;
   client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
-  if (client == NULL) {
+  if (client != NULL) {
+    // key in the ACL: same replay check as a guest login (RAM, spec 2.4 'requests as today')
+    if (sender_timestamp <= client->last_timestamp) {
+      MESH_DEBUG_PRINTLN("Possible login replay attack!");
+      return 0;
+    }
+    client->last_timestamp = sender_timestamp;
+  } else {
     client = acl.putClient(sender, 0, true);   // shared (guest) entry, may be evicted when the list is full
     if (client == NULL) return 0;
     if (sender_timestamp <= client->last_timestamp) {
@@ -881,6 +888,9 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     uint32_t sender_timestamp;
     memcpy(&sender_timestamp, data, 4); // timestamp (by sender's RTC clock - which could be wrong)
     uint8_t flags = (data[4] >> 2);        // message attempt number, and other flags
+#ifdef HAM_MODE
+    mesh::ham::AdminVerdict ham_verdict = mesh::ham::ADMIN_REJECT;
+#endif
 
     if (!(flags == TXT_TYPE_PLAIN || flags == TXT_TYPE_CLI_DATA || flags == TXT_TYPE_CLI_COMMAND)) {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: unsupported text type received: flags=%02x", (uint32_t)flags);
@@ -889,9 +899,17 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       _err_flags |= ERR_EVENT_DIAG1;   // report in next Get Stats
     } else if (_reply_echo.matches(data, 5 + strnlen((const char *)&data[5], len - 5))) {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: text is our own CLI reply");
+#ifdef HAM_MODE
+    } else if ((ham_verdict = hamCheckAdminCmd(client, sender_timestamp, (const char *)&data[5],
+                                               strnlen((const char *)&data[5], len - 5))) != mesh::ham::ADMIN_REJECT) {
+      // spec 4.4: higher timestamp = new command (stored in flash), same timestamp and text = retry
+      bool is_retry = (ham_verdict == mesh::ham::ADMIN_RETRY);
+      if (sender_timestamp > client->last_timestamp) client->last_timestamp = sender_timestamp;
+#else
     } else if (sender_timestamp >= client->last_timestamp) { // prevent replay attacks
       bool is_retry = (sender_timestamp == client->last_timestamp);
       client->last_timestamp = sender_timestamp;
+#endif
       client->last_activity = getRTCClock()->getCurrentTime();
 
       // len can be > original length, but 'text' will be padded with zeroes
@@ -919,14 +937,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       char *reply = (char *)&temp[5];
       if (is_retry) {
         *reply = 0;
-      } else {
 #ifdef HAM_MODE
-        // Version 1: administration only locally over USB/serial (remote admin comes in V2, spec 4.4)
-        (void) command;
-        strcpy(reply, "Err - remote CLI off (ham V1: USB only)");
-#else
-        handleCommand(sender_timestamp, command, reply);
+      } else if (ham_admin_store_failed) {
+        strcpy(reply, "Err - flash write failed, command not run");
 #endif
+      } else {
+        handleCommand(sender_timestamp, command, reply);
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1076,6 +1092,8 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   ham_radio_ok = false;   // nothing is sent until begin() has checked the radio settings
   ham_active_freq = ham_active_bw = 0;
   n_ham_login_rejected = 0;
+  n_ham_admin_rejected = n_ham_admin_retry = n_ham_admin_store_fail = 0;
+  ham_admin_store_failed = false;
 #endif
   region_load_active = false;
   recv_pkt_region = NULL;
@@ -1145,6 +1163,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
   // load persisted prefs
   _cli.loadPrefs(_fs);
   acl.load(_fs, self_id);
+#ifdef HAM_MODE
+  hamLoadAdminTs();   // replay protection survives restarts (spec 2.4)
+#endif
   // TODO: key_store.begin();
   region_map.load(_fs);
 
@@ -1491,16 +1512,144 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 #ifdef HAM_MODE
   } else if (strcmp(command, "ham status") == 0) {
     formatHamStatus(reply);
+  } else if (strcmp(command, "ham auth") == 0) {
+    formatHamAuth(reply);
   } else {
+    // Over radio, a change that removes the callsign from the advert name is undone: the node
+    // would go silent and could then only be reached over USB (spec 3.3, 4.4).
+    char old_name[sizeof(_prefs.node_name)];
+    uint8_t old_loc = _prefs.advert_loc_policy;
+    memcpy(old_name, _prefs.node_name, sizeof(old_name));
+
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
     bool had = hasHamStation();
     hamUpdateStation();   // 'set name' and 'set advert.loc' can change the callsign (spec 3.2)
-    if (memcmp(command, "set name ", 9) == 0 && memcmp(reply, "OK", 2) == 0 && !hasHamStation()) {
+    if (sender_timestamp != 0 && had && !hasHamStation()) {
+      memcpy(_prefs.node_name, old_name, sizeof(old_name));
+      _prefs.advert_loc_policy = old_loc;
+      savePrefs();
+      hamUpdateStation();
+      strcpy(reply, "Err - would remove callsign from advert name (node silent), local only");
+    } else if (memcmp(command, "set name ", 9) == 0 && memcmp(reply, "OK", 2) == 0 && !hasHamStation()) {
       strcpy(reply, "OK - WAITING: no callsign in name, node is silent");
     } else if (had && !hasHamStation()) {
       strcpy(reply, "OK - WAITING: callsign no longer in advert name, node is silent");
     }
   }
+}
+
+// ---- remote administration (spec 2.3, 2.4, 4.4) ------------------------------------------------
+
+#define HAM_ADMIN_TS_FILE  "/ham_admin_ts"
+
+static bool hamKeepAdmin(const uint8_t* key, void* ctx) {
+  ClientInfo* c = ((ClientACL *)ctx)->getClient(key, PUB_KEY_SIZE);
+  return c != NULL && c->isAdmin();
+}
+
+void MyMesh::hamLoadAdminTs() {
+  uint8_t buf[HAM_ADMIN_TS_BUF_MAX];
+  size_t len = 0;
+  if (_fs->exists(HAM_ADMIN_TS_FILE)) {
+#if defined(RP2040_PLATFORM)
+    File f = _fs->open(HAM_ADMIN_TS_FILE, "r");
+#else
+    File f = _fs->open(HAM_ADMIN_TS_FILE);
+#endif
+    if (f) {
+      len = f.read(buf, sizeof(buf));
+      if (f.available() > 0) len = sizeof(buf) + 1;   // too long: corrupt
+      f.close();
+    } else {
+      len = sizeof(buf) + 1;   // exists but cannot be read: treat as corrupt
+    }
+  }
+  mesh::ham::AdminTsLoad r = len > sizeof(buf) ? mesh::ham::ADMIN_TS_CORRUPT : ham_admin_ts.deserialise(buf, len);
+  if (r == mesh::ham::ADMIN_TS_CORRUPT) {
+    // Safe state: the replay floor of every admin becomes our current time, so commands
+    // recorded before now cannot be replayed. Depends on the clock, see docs/ham/repeater-v1.md.
+    uint32_t now = getRTCClock()->getCurrentTime();
+    ham_admin_ts.clear();
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      ClientInfo* c = acl.getClientByIdx(i);
+      if (c->isAdmin()) ham_admin_ts.set(c->id.pub_key, now);
+    }
+    hamSaveAdminTs();
+    Serial.printf("HAM-%s: admin replay state corrupt, floor set to clock %lu\n", mesh::ham::region().code, (unsigned long)now);
+  }
+}
+
+bool MyMesh::hamSaveAdminTs() {
+  uint8_t buf[HAM_ADMIN_TS_BUF_MAX];
+  size_t len = ham_admin_ts.serialise(buf, sizeof(buf));
+  if (len == 0) return false;
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(HAM_ADMIN_TS_FILE);
+  File f = _fs->open(HAM_ADMIN_TS_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open(HAM_ADMIN_TS_FILE, "w");
+#else
+  File f = _fs->open(HAM_ADMIN_TS_FILE, "w", true);
+#endif
+  if (!f) return false;
+  bool ok = f.write(buf, len) == len;
+  f.close();
+  return ok;
+}
+
+mesh::ham::AdminVerdict MyMesh::hamCheckAdminCmd(ClientInfo* client, uint32_t ts, const char* text, size_t text_len) {
+  ham_admin_store_failed = false;
+  uint32_t hash = mesh::ham::adminCommandHash(text, text_len);
+  uint32_t last = ham_admin_ts.get(client->id.pub_key);
+  mesh::ham::AdminVerdict v = mesh::ham::adminReplayCheck(last, client->ham_cli_hash, client->ham_cli_hash_valid, ts, hash);
+  if (v == mesh::ham::ADMIN_REJECT) {
+    n_ham_admin_rejected++;
+    MESH_DEBUG_PRINTLN("admin command rejected (replay), ts=%lu last=%lu", (unsigned long)ts, (unsigned long)last);
+    return v;
+  }
+  if (v == mesh::ham::ADMIN_RETRY) {
+    n_ham_admin_retry++;
+    return v;
+  }
+  // ADMIN_EXECUTE: store the timestamp in flash before the command runs (spec 2.4)
+  if (!ham_admin_ts.set(client->id.pub_key, ts)) {
+    ham_admin_ts.retain(hamKeepAdmin, &acl);   // full: drop keys that are no longer admin
+    if (!ham_admin_ts.set(client->id.pub_key, ts)) { ham_admin_store_failed = true; }
+  }
+  if (!ham_admin_store_failed && !hamSaveAdminTs()) ham_admin_store_failed = true;
+  if (ham_admin_store_failed) {
+    n_ham_admin_store_fail++;
+    if (last != 0) ham_admin_ts.set(client->id.pub_key, last); else ham_admin_ts.remove(client->id.pub_key);
+    client->ham_cli_hash_valid = false;   // a retry of this command gets a new attempt
+    return v;
+  }
+  client->ham_cli_hash = hash;
+  client->ham_cli_hash_valid = true;
+  return v;
+}
+
+void MyMesh::onHamAuthEvent(uint8_t events, uint8_t prefix) {
+  if (events & mesh::ham::AUTH_EVENT_PREFIX_BLOCK) {
+    Serial.printf("HAM-%s: %d wrong HMAC from prefix %02X, ignored for 10 min\n", mesh::ham::region().code,
+                  HAM_AUTH_PREFIX_LIMIT, (uint32_t)prefix);
+  }
+  if (events & mesh::ham::AUTH_EVENT_GLOBAL_PAUSE) {
+    Serial.printf("HAM-%s: over %d wrong HMAC in 10 min, admin/requests paused 10 min\n", mesh::ham::region().code,
+                  HAM_AUTH_GLOBAL_LIMIT);
+  }
+}
+
+void MyMesh::formatHamAuth(char* reply) {
+  mesh::ham::AuthLimiter& lim = getHamAuthLimiter();
+  uint32_t now = _ms->getMillis();
+  bool paused = lim.globalPaused(now);
+  int blocked = lim.numBlockedNow(now);
+  // 160 chars max (CLI reply limit)
+  snprintf(reply, 160, "auth fail %lu badkey %lu, blocks %lu (now %d), pauses %lu%s, ignored %lu, admin rej %lu retry %lu storefail %lu",
+    (unsigned long)getNumHamAuthFail(), (unsigned long)getNumHamBadKey(),
+    (unsigned long)lim.getNumPrefixBlocks(), blocked, (unsigned long)lim.getNumGlobalPauses(), paused ? " (active)" : "",
+    (unsigned long)lim.getNumIgnored(), (unsigned long)n_ham_admin_rejected, (unsigned long)n_ham_admin_retry,
+    (unsigned long)n_ham_admin_store_fail);
 }
 
 void MyMesh::hamUpdateStation() {
