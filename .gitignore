@@ -17,3 +17,7 @@ compile_commands.json
 .venv/
 venv/
 platformio.local.ini
+
+# ham mode: local CMake test builds and Python caches
+build/
+__pycache__/

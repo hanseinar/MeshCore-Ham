@@ -29,3 +29,16 @@ jobs:
       # upstream native tests still pass on the ham branch.
       - name: Run upstream unit tests (PlatformIO)
         run: pio test -e native -e native_kiss_modem -vv
+
+  decoder-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reference decoder tests (spec 1a)
+        run: |
+          python3 -m pip install cryptography==50.0.1
+          python3 tools/ham-decoder/gen_vectors.py --check
+          python3 -m unittest -v tools/ham-decoder/test_decoder.py
