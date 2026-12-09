@@ -34,6 +34,19 @@ class Mesh : public Dispatcher {
   //void routeRecvAcks(Packet* packet, uint32_t delay_millis);
   DispatcherAction forwardMultipartDirect(Packet* pkt, uint32_t delay_millis);
 
+#ifdef HAM_MODE
+  // Amateur mode payload (spec 1.4): every payload starts with the OP block of the node that
+  // made the packet. Own packets use our own callsign (the same block as STN, spec 1.5).
+  uint32_t n_ham_fwd_too_long;   // not forwarded: new path entry + own STN exceeds 255 bytes (spec 1.3)
+  uint32_t n_ham_auth_fail;      // addressed to us, known sender, but no HMAC matched (spec 2.3)
+  uint32_t n_ham_bad_key;        // ANON_REQ with invalid public key or zero shared secret (spec 1a.2)
+
+  Packet* hamNewPacket(uint8_t type, const uint8_t* op, uint8_t op_len, size_t body_len);
+  Packet* hamCreateAck(const uint8_t* op, uint8_t op_len, const uint8_t* ack, uint8_t len);
+  Packet* hamCreateMultiAck(const uint8_t* op, uint8_t op_len, const uint8_t* ack, uint8_t len, uint8_t remaining);
+  void hamControlRecv(const Packet* pkt);
+#endif
+
 protected:
   DispatcherAction onRecvPacket(Packet* pkt) override;
 
@@ -169,6 +182,9 @@ protected:
   Mesh(Radio& radio, MillisecondClock& ms, RNG& rng, RTCClock& rtc, PacketManager& mgr, MeshTables& tables)
     : Dispatcher(radio, ms, mgr), _rng(&rng), _rtc(&rtc), _tables(&tables)
   {
+#ifdef HAM_MODE
+    n_ham_fwd_too_long = n_ham_auth_fail = n_ham_bad_key = 0;
+#endif
   }
 
   MeshTables* getTables() const { return _tables; }
@@ -180,8 +196,18 @@ public:
   LocalIdentity self_id;
 
   RNG* getRNG() const { return _rng; }
+
+#ifdef HAM_MODE
+  uint32_t getNumHamFwdTooLong() const { return n_ham_fwd_too_long; }
+  uint32_t getNumHamAuthFail() const { return n_ham_auth_fail; }
+  uint32_t getNumHamBadKey() const { return n_ham_bad_key; }
+#endif
   RTCClock* getRTCClock() const { return _rtc; }
 
+  // HAM_MODE: every create*() puts VER_4 in the header and our own callsign (OP) first in the
+  // payload, and returns NULL if no callsign is set (spec 3.3). 'secret' is the ECDH shared
+  // secret S; K_dm/K_chan are derived from it/the channel PSK. Nothing is encrypted.
+  // createRawData() always returns NULL (RAW_CUSTOM is not allowed, spec 1.4).
   Packet* createAdvert(const LocalIdentity& id, const uint8_t* app_data=NULL, size_t app_data_len=0);
   Packet* createDatagram(uint8_t type, const Identity& dest, const uint8_t* secret, const uint8_t* data, size_t len);
   Packet* createAnonDatagram(uint8_t type, const LocalIdentity& sender, const Identity& dest, const uint8_t* secret, const uint8_t* data, size_t data_len);

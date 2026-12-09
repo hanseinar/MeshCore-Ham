@@ -38,6 +38,7 @@ int Mesh::searchChannelsByHash(const uint8_t* hash, GroupChannel channels[], int
   return 0;  // not found
 }
 
+#ifndef HAM_MODE   // amateur mode versions are in MeshHam.cpp
 DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
   if (pkt->isRouteDirect() && pkt->getPayloadType() == PAYLOAD_TYPE_TRACE) {
     if (pkt->path_len < MAX_PATH_SIZE) {
@@ -331,6 +332,8 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
   return action;
 }
 
+#endif  // !HAM_MODE
+
 void Mesh::removeSelfFromPath(Packet* pkt) {
   // remove our hash from 'path'
   pkt->setPathHashCount(pkt->getPathHashCount() - 1);  // decrement the count
@@ -345,6 +348,13 @@ DispatcherAction Mesh::routeRecvPacket(Packet* packet) {
   uint8_t n = packet->getPathHashCount();
   if (packet->isRouteFlood() && !packet->isMarkedDoNotRetransmit()
     && (n + 1)*packet->getPathHashSize() <= MAX_PATH_SIZE && allowPacketForward(packet)) {
+#ifdef HAM_MODE
+    if (hasHamStation() && !hamFitsFrame(packet, packet->getPathHashSize())) {   // new path entry + own STN > 255 (spec 1.3)
+      MESH_DEBUG_PRINTLN("%s Mesh::routeRecvPacket(): frame would exceed 255 bytes, not forwarded", getLogDateTime());
+      n_ham_fwd_too_long++;
+      return ACTION_RELEASE;
+    }
+#endif
     // append this node's hash to 'path'
     self_id.copyHashTo(&packet->path[n * packet->getPathHashSize()], packet->getPathHashSize());
     packet->setPathHashCount(n + 1);
@@ -356,6 +366,7 @@ DispatcherAction Mesh::routeRecvPacket(Packet* packet) {
   return ACTION_RELEASE;
 }
 
+#ifndef HAM_MODE   // amateur mode versions are in MeshHam.cpp
 DispatcherAction Mesh::forwardMultipartDirect(Packet* pkt, uint32_t delay_millis) {
   uint8_t remaining = pkt->payload[0] >> 4;  // num of packets in this multipart sequence still to be sent
   uint8_t type = pkt->payload[0] & 0x0F;
@@ -439,11 +450,15 @@ Packet* Mesh::createAdvert(const LocalIdentity& id, const uint8_t* app_data, siz
 
 #define MAX_COMBINED_PATH  (MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE)
 
+#endif  // !HAM_MODE
+
 Packet* Mesh::createPathReturn(const Identity& dest, const uint8_t* secret, const uint8_t* path, uint8_t path_len, uint8_t extra_type, const uint8_t*extra, size_t extra_len) {
   uint8_t dest_hash[PATH_HASH_SIZE];
   dest.copyHashTo(dest_hash);
   return createPathReturn(dest_hash, secret, path, path_len, extra_type, extra, extra_len);
 }
+
+#ifndef HAM_MODE
 
 Packet* Mesh::createPathReturn(const uint8_t* dest_hash, const uint8_t* secret, const uint8_t* path, uint8_t path_len, uint8_t extra_type, const uint8_t*extra, size_t extra_len) {
   uint8_t path_hash_size = (path_len >> 6) + 1;
@@ -634,6 +649,8 @@ Packet* Mesh::createControlData(const uint8_t* data, size_t len) {
   return packet;
 }
 
+#endif  // !HAM_MODE
+
 void Mesh::sendFlood(Packet* packet, uint32_t delay_millis, uint8_t path_hash_size) {
   if (packet->getPayloadType() == PAYLOAD_TYPE_TRACE) {
     MESH_DEBUG_PRINTLN("%s Mesh::sendFlood(): TRACE type not suspported", getLogDateTime());
@@ -696,6 +713,13 @@ void Mesh::sendDirect(Packet* packet, const uint8_t* path, uint8_t path_len, uin
 
   uint8_t pri;
   if (packet->getPayloadType() == PAYLOAD_TYPE_TRACE) {   // TRACE packets are different
+#ifdef HAM_MODE
+    if (packet->payload_len + path_len > MAX_PACKET_PAYLOAD) {
+      MESH_DEBUG_PRINTLN("%s Mesh::sendDirect(): TRACE path too long", getLogDateTime());
+      releasePacket(packet);
+      return;
+    }
+#endif
     // for TRACE packets, path is appended to end of PAYLOAD. (path is used for SNR's)
     memcpy(&packet->payload[packet->payload_len], path, path_len);  // NOTE: path_len here can be > 64, and NOT in the new scheme
     packet->payload_len += path_len;

@@ -72,6 +72,17 @@ public:
 
   /** \returns true if type is one that amateur mode may send or accept (not RAW_CUSTOM or unknown) */
   static bool isHamPayloadType(uint8_t type);
+
+  /**
+   * \brief  Length of the OP block at the start of 'payload' (spec 1.4): 1 + number of characters.
+   *         readFrom() has already checked OP on every received packet.
+   * \returns 0 if the payload is empty or shorter than the block claims.
+   */
+  uint8_t getHamOpLen() const {
+    if (payload_len == 0) return 0;
+    uint8_t n = 1 + (payload[0] & 0x0F);
+    return n <= payload_len ? n : 0;
+  }
 #endif
 
   /**

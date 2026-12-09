@@ -80,6 +80,15 @@ public:
   */
   void calcSharedSecret(uint8_t* secret, const uint8_t* other_pub_key) const;
 
+#ifdef HAM_MODE
+  /**
+   * \brief  Shared secret S for amateur mode (spec 1a.2), with validation: 'other_pub_key'
+   *         must decode as an Ed25519 point and S must not be all zero.
+   * \returns false (secret zeroed) if the key is rejected.
+   */
+  bool calcHamSharedSecret(uint8_t* secret, const uint8_t* other_pub_key) const;
+#endif
+
   /**
    * \brief  Validates that a given private key can be used for ECDH / shared-secret operations.
    * \param  prv IN - the private key to validate (must be PRV_KEY_SIZE bytes)

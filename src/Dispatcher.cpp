@@ -262,7 +262,12 @@ void Dispatcher::checkRecv() {
 
     if (pkt->getPayloadType() == PAYLOAD_TYPE_PATH || pkt->getPayloadType() == PAYLOAD_TYPE_REQ
         || pkt->getPayloadType() == PAYLOAD_TYPE_RESPONSE || pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) {
+#ifdef HAM_MODE
+      { uint8_t o = pkt->getHamOpLen();   // dest/src follow the OP block (spec 1.4)
+        Serial.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[o + 1], (uint32_t)pkt->payload[o]); }
+#else
       Serial.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[1], (uint32_t)pkt->payload[0]);
+#endif
     } else {
       Serial.printf("\n");
     }
@@ -402,7 +407,12 @@ void Dispatcher::checkSend() {
             len, outbound->getPayloadType(), outbound->isRouteDirect() ? "D" : "F", outbound->payload_len);
       if (outbound->getPayloadType() == PAYLOAD_TYPE_PATH || outbound->getPayloadType() == PAYLOAD_TYPE_REQ
         || outbound->getPayloadType() == PAYLOAD_TYPE_RESPONSE || outbound->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) {
+#ifdef HAM_MODE
+        { uint8_t o = outbound->getHamOpLen();   // dest/src follow the OP block (spec 1.4)
+          Serial.printf(" [%02X -> %02X]\n", (uint32_t)outbound->payload[o + 1], (uint32_t)outbound->payload[o]); }
+#else
         Serial.printf(" [%02X -> %02X]\n", (uint32_t)outbound->payload[1], (uint32_t)outbound->payload[0]);
+#endif
       } else {
         Serial.printf("\n");
       }
@@ -418,6 +428,9 @@ Packet* Dispatcher::obtainNewPacket() {
   } else {
     pkt->payload_len = pkt->path_len = 0;
     pkt->_snr = 0;
+#ifdef HAM_MODE
+    pkt->stn_len = 0;   // STN is set by checkSend() when the packet is transmitted
+#endif
   }
   return pkt;
 }

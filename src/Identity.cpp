@@ -3,6 +3,9 @@
 #define ED25519_NO_SEED  1
 #include <ed_25519.h>
 #include <Ed25519.h>
+#ifdef HAM_MODE
+  #include "helpers/ham/HamCrypto.h"
+#endif
 
 #ifdef USE_CC310_HW_CRYPTO
 #include <Adafruit_nRFCrypto.h>
@@ -166,5 +169,11 @@ void LocalIdentity::sign(uint8_t* sig, const uint8_t* message, int msg_len) cons
 void LocalIdentity::calcSharedSecret(uint8_t* secret, const uint8_t* other_pub_key) const {
   ed25519_key_exchange(secret, other_pub_key, prv_key);
 }
+
+#ifdef HAM_MODE
+bool LocalIdentity::calcHamSharedSecret(uint8_t* secret, const uint8_t* other_pub_key) const {
+  return ham::sharedSecret(prv_key, other_pub_key, secret);
+}
+#endif
 
 }

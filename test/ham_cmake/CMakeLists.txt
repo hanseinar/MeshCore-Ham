@@ -29,13 +29,19 @@ list(FILTER ED25519_SRC EXCLUDE REGEX ".*/seed\\.c$")
 add_library(ham_core STATIC
   ${ED25519_SRC}
   ${CRYPTO}/Crypto.cpp ${CRYPTO}/Hash.cpp ${CRYPTO}/SHA256.cpp
+  ${CRYPTO}/SHA512.cpp ${CRYPTO}/Ed25519.cpp ${CRYPTO}/Curve25519.cpp ${CRYPTO}/BigNumberUtil.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/rng_stub.cpp
   ${ROOT}/src/helpers/ham/HamCrypto.cpp
   ${ROOT}/src/helpers/ham/HamCallsign.cpp
   ${ROOT}/src/helpers/ham/HamRegion.cpp
   ${ROOT}/src/Packet.cpp
   ${ROOT}/src/Dispatcher.cpp
+  ${ROOT}/src/Mesh.cpp
+  ${ROOT}/src/MeshHam.cpp
+  ${ROOT}/src/Identity.cpp
+  ${ROOT}/src/Utils.cpp
   ${ROOT}/src/helpers/StaticPoolPacketManager.cpp)
-# Stream.h is the only Arduino header Packet/Dispatcher need. It is copied to its own
+# Stream.h is the only Arduino header Packet/Dispatcher/Mesh/Utils need. It is copied to its own
 # directory so the other mocks (fake SHA256.h, Identity.h, Utils.h) cannot shadow real ones.
 configure_file(${ROOT}/test/mocks/Stream.h ${CMAKE_CURRENT_BINARY_DIR}/stream_mock/Stream.h COPYONLY)
 target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRYPTO}

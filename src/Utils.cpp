@@ -1,5 +1,7 @@
 #include "Utils.h"
+#ifndef HAM_MODE
 #include <AES.h>
+#endif
 #include <SHA256.h>
 
 #ifdef USE_CC310_HW_CRYPTO
@@ -50,6 +52,7 @@ void Utils::sha256(uint8_t *hash, size_t hash_len, const uint8_t* frag1, int fra
 #endif
 }
 
+#ifndef HAM_MODE   // amateur mode: no encryption functions in the build (spec 2.5)
 int Utils::decrypt(const uint8_t* shared_secret, uint8_t* dest, const uint8_t* src, int src_len) {
 #ifdef USE_CC310_HW_CRYPTO
   static SaSiAesUserContext_t ctx;
@@ -173,6 +176,7 @@ int Utils::MACThenDecrypt(const uint8_t* shared_secret, uint8_t* dest, const uin
   }
   return 0; // invalid HMAC
 }
+#endif  // !HAM_MODE
 
 static const char hex_chars[] = "0123456789ABCDEF";
 
