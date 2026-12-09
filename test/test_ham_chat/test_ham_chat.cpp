@@ -3,6 +3,7 @@
 // export/import of the node's own advert with STN, and end-to-end DM with ACK.
 #include <gtest/gtest.h>
 #include <string.h>
+#include <algorithm>
 #include <deque>
 #include <string>
 #include <vector>
