@@ -348,7 +348,10 @@ void Dispatcher::checkSend() {
 #ifdef HAM_MODE
     // Every frame we transmit carries our own STN, whether we made the packet or forward it (spec 1.5).
     bool ok = false;
-    if (ham_stn_len == 0) {
+    if (!hamTransmitAllowed()) {
+      MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): transmit blocked (radio settings), packet dropped", getLogDateTime());
+      n_ham_tx_blocked++;
+    } else if (ham_stn_len == 0) {
       MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): no callsign, packet dropped", getLogDateTime());
       n_ham_tx_no_stn++;
     } else if (outbound->getFrameLengthWith(ham_stn_len) > MAX_TRANS_UNIT) {

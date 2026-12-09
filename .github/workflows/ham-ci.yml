@@ -30,6 +30,35 @@ jobs:
       - name: Run upstream unit tests (PlatformIO)
         run: pio test -e native -e native_kiss_modem -vv
 
+  firmware-ham:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [LilyGo_T-Echo_repeater_ham, Tbeam_SX1262_repeater_ham]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Build Environment
+        uses: ./.github/actions/setup-build-environment
+      - name: Build ${{ matrix.env }} (spec 7.2, test C1)
+        env:
+          FIRMWARE_VERSION: v1.19.0-ham
+        run: /usr/bin/env bash build.sh build-firmware ${{ matrix.env }}
+      - name: No encryption functions in the firmware (test H4)
+        run: |
+          ELF=.pio/build/${{ matrix.env }}/firmware.elf
+          if [ "${{ matrix.env }}" = "Tbeam_SX1262_repeater_ham" ]; then NM=$(ls ~/.platformio/packages/toolchain-xtensa-esp32/bin/*-nm | head -1); else NM=$(ls ~/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-nm | head -1); fi
+          echo "nm: $NM"
+          if "$NM" -C "$ELF" | grep -E 'mesh::Utils::(encrypt|decrypt|encryptThenMAC|MACThenDecrypt)\('; then
+            echo "encryption function found in ham firmware"; exit 1
+          fi
+          "$NM" -C "$ELF" | grep -c 'mesh::ham::' 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.env }}
+          path: out
+          if-no-files-found: error
+
   decoder-python:
     runs-on: ubuntu-latest
     steps:

@@ -4,6 +4,9 @@
 #include "AdvertDataHelpers.h"
 #include "TxtDataHelpers.h"
 #include <RTClib.h>
+#ifdef HAM_MODE
+  #include "ham/HamPolicy.h"
+#endif
 
 #ifndef BRIDGE_MAX_BAUD
 #define BRIDGE_MAX_BAUD 115200
@@ -180,7 +183,70 @@ uint8_t CommonCLI::buildAdvertData(uint8_t node_type, uint8_t* app_data) {
   }
 }
 
+#ifdef HAM_MODE
+static bool startsWith(const char* s, const char* p) { return strncmp(s, p, strlen(p)) == 0; }
+
+// Radio check for 'set radio', 'set freq' and 'tempradio' (spec 6.1). Values that fail are
+// refused here and never stored or applied. true = command refused, reply written.
+static bool hamRefuseRadio(float freq, float bw, char* reply) {
+  mesh::ham::RadioCheck r = mesh::ham::checkRadio(mesh::ham::region(), freq, bw);
+  if (r == mesh::ham::RADIO_OK) return false;
+  sprintf(reply, "Err - %s", mesh::ham::radioCheckText(r));
+  return true;
+}
+
+/*
+ * Amateur mode command filter, before any other CLI handling (spec 4.2, 4.5, 6.1, 6.5).
+ * true = command handled (refused) here, reply written.
+ */
+bool CommonCLI::hamFilterCommand(uint32_t sender_timestamp, const char* command, char* reply) {
+  // passwords are not used: login is by key (ACL) only, spec 4.2
+  if (startsWith(command, "password") || startsWith(command, "set guest.password") || startsWith(command, "set ro.password")
+      || startsWith(command, "get guest.password") || startsWith(command, "get ro.password") || startsWith(command, "get password")) {
+    strcpy(reply, "Err - no passwords in ham mode (use setperm)");
+    return true;
+  }
+  // secrets never over radio, spec 4.5 (V1 has no remote CLI at all, this is the second guard)
+  if (sender_timestamp != 0 && (startsWith(command, "set prv.key") || startsWith(command, "get prv.key"))) {
+    strcpy(reply, "Err - local only (ham mode)");
+    return true;
+  }
+  if (startsWith(command, "set bridge.") || startsWith(command, "get bridge.")) {
+    strcpy(reply, "Err - no bridge in ham mode");
+    return true;
+  }
+  // radio settings, spec 6.1 and 6.5: 'set radio' and 'set freq' local only, all three checked
+  if (startsWith(command, "set radio ") || startsWith(command, "set freq ")) {
+    if (sender_timestamp != 0) {
+      strcpy(reply, "Err - local only (ham mode)");
+      return true;
+    }
+    if (command[4] == 'f') {
+      return hamRefuseRadio(strtof(&command[9], nullptr), _prefs->bw, reply);
+    }
+    char tmp[132];
+    StrHelper::strncpy(tmp, &command[10], sizeof(tmp));
+    const char* parts[4];
+    int num = mesh::Utils::parseTextParts(tmp, parts, 4);
+    if (num < 2) { strcpy(reply, "Error, invalid radio params"); return true; }
+    return hamRefuseRadio(strtof(parts[0], nullptr), strtof(parts[1], nullptr), reply);
+  }
+  if (startsWith(command, "tempradio ")) {
+    char tmp[132];
+    StrHelper::strncpy(tmp, &command[10], sizeof(tmp));
+    const char* parts[5];
+    int num = mesh::Utils::parseTextParts(tmp, parts, 5);
+    if (num < 2) { strcpy(reply, "Error, invalid params"); return true; }
+    return hamRefuseRadio(strtof(parts[0], nullptr), strtof(parts[1], nullptr), reply);
+  }
+  return false;
+}
+#endif
+
 void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* reply) {
+#ifdef HAM_MODE
+    if (hamFilterCommand(sender_timestamp, command, reply)) return;
+#endif
     if (_prefs->getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {   // is a radio CLI command?
       if (_prefs->getRadioPrefs()->isDirty()) { savePrefs(); }
       return;
@@ -289,7 +355,11 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       bool s = _callbacks->formatFileSystem();
       sprintf(reply, "File system erase: %s", s ? "OK" : "Err");
     } else if (memcmp(command, "ver", 3) == 0) {
+#ifdef HAM_MODE
+      sprintf(reply, "%s HAM-%s (Build: %s)", _callbacks->getFirmwareVer(), mesh::ham::region().code, _callbacks->getBuildDate());
+#else
       sprintf(reply, "%s (Build: %s)", _callbacks->getFirmwareVer(), _callbacks->getBuildDate());
+#endif
     } else if (memcmp(command, "board", 5) == 0) {
       sprintf(reply, "%s", _board->getManufacturerName());
     } else if (strcmp(command, "power") == 0) {

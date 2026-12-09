@@ -34,6 +34,7 @@ add_library(ham_core STATIC
   ${ROOT}/src/helpers/ham/HamCrypto.cpp
   ${ROOT}/src/helpers/ham/HamCallsign.cpp
   ${ROOT}/src/helpers/ham/HamRegion.cpp
+  ${ROOT}/src/helpers/ham/HamPolicy.cpp
   ${ROOT}/src/Packet.cpp
   ${ROOT}/src/Dispatcher.cpp
   ${ROOT}/src/Mesh.cpp

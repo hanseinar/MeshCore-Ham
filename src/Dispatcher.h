@@ -146,6 +146,7 @@ protected:
   uint32_t n_ham_tx_too_long;             // frames over MAX_TRANS_UNIT with own STN (spec 1.3)
   uint32_t n_ham_tx_no_stn;               // dropped because no own callsign is set
   uint32_t n_ham_tx_invalid;              // dropped because frame fails our own receive filter
+  uint32_t n_ham_tx_blocked;              // dropped because hamTransmitAllowed() said no
 #endif
 
   Dispatcher(Radio& radio, MillisecondClock& ms, PacketManager& mgr)
@@ -164,7 +165,7 @@ protected:
     duty_cycle_window_ms = 3600000;
 #ifdef HAM_MODE
     ham_stn_len = 0;
-    n_ham_rx_rejected = n_ham_tx_too_long = n_ham_tx_no_stn = n_ham_tx_invalid = 0;
+    n_ham_rx_rejected = n_ham_tx_too_long = n_ham_tx_no_stn = n_ham_tx_invalid = n_ham_tx_blocked = 0;
 #endif
   }
 
@@ -185,6 +186,14 @@ protected:
   virtual bool getCADEnabled() const { return false; }    // hardware CAD disabled by default
   virtual int getAGCResetInterval() const { return 0; }    // disabled by default
   virtual unsigned long getDutyCycleWindowMs() const { return 3600000; }
+#ifdef HAM_MODE
+  /**
+   * \brief  Last guard, asked just before every transmission (spec 6.1, the onBeforeTransmit
+   *         hook). The node checks its active radio settings here. false: the frame is dropped
+   *         and counted, nothing is transmitted.
+   */
+  virtual bool hamTransmitAllowed() const { return true; }
+#endif
 
 public:
   void begin();
@@ -232,6 +241,7 @@ public:
   uint32_t getNumHamTxTooLong() const { return n_ham_tx_too_long; }
   uint32_t getNumHamTxNoStation() const { return n_ham_tx_no_stn; }
   uint32_t getNumHamTxInvalid() const { return n_ham_tx_invalid; }
+  uint32_t getNumHamTxBlocked() const { return n_ham_tx_blocked; }
 #endif
 
 private:

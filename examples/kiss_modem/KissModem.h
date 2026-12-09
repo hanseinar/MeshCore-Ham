@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef HAM_MODE
+  #error "HAM_MODE cannot be combined with the KISS modem (spec 2.6, 7.2)"
+#endif
+
 #include <Arduino.h>
 #include <Identity.h>
 #include <Utils.h>

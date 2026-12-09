@@ -24,6 +24,14 @@
 #define WITH_BRIDGE
 #endif
 
+#ifdef HAM_MODE
+  #if defined(WITH_BRIDGE) || defined(WITH_RS232_BRIDGE) || defined(WITH_ESPNOW_BRIDGE)
+    #error "HAM_MODE cannot be combined with a bridge (spec 2.6, 7.2)"
+  #endif
+  #include <helpers/ham/HamCallsign.h>
+  #include <helpers/ham/HamPolicy.h>
+#endif
+
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/ClientACL.h>
@@ -117,6 +125,15 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   ESPNowBridge bridge;
 #endif
 
+#ifdef HAM_MODE
+  bool ham_radio_ok;            // active radio settings pass the segment check (spec 6.1)
+  float ham_active_freq, ham_active_bw;
+  uint32_t n_ham_login_rejected;   // ANON_REQ with a type that is not in spec 6.4 (e.g. a password)
+  void hamUpdateStation();      // callsign from node name -> STN, or silent (spec 3.2, 3.3)
+  void hamApplyRadio(float freq, float bw, uint8_t sf, uint8_t cr);
+  void formatHamStatus(char* reply);
+#endif
+
   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
   uint8_t handleAnonRegionsReq(const mesh::Identity& sender, uint32_t sender_timestamp, const uint8_t* data);
@@ -134,6 +151,10 @@ protected:
   float getAirtimeBudgetFactor() const override {
     return _prefs.airtime_factor;
   }
+
+#ifdef HAM_MODE
+  bool hamTransmitAllowed() const override { return ham_radio_ok; }   // last guard before every TX
+#endif
 
   bool allowPacketForward(const mesh::Packet* packet) override;
   const char* getLogDateTime() override;

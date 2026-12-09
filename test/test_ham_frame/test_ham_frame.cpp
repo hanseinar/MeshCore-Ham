@@ -105,10 +105,13 @@ public:
   int n_recv = 0;
   bool forward = true;     // retransmit everything received (like a repeater)
   int add_path = 0;        // path bytes added before forwarding (as Mesh does)
+  bool tx_allowed = true;  // answer of the last-guard hook (spec 6.1)
 
   TestDispatcher(Radio& r, MillisecondClock& c, PacketManager& m) : Dispatcher(r, c, m) { }
 
 protected:
+  bool hamTransmitAllowed() const override { return tx_allowed; }
+
   DispatcherAction onRecvPacket(Packet* pkt) override {
     n_recv++;
     if (!forward) return ACTION_RELEASE;
@@ -460,4 +463,29 @@ TEST(HamFrame, SendGuardDropsFramesFailingReceiveFilter) {
   EXPECT_EQ(h.radio.tx.size(), 0u);
   EXPECT_EQ(h.d.getNumHamTxInvalid(), 4u);
   EXPECT_EQ(h.mgr.getFreeCount(), 16);
+}
+
+// ---------- last guard before transmit (spec 6.1, onBeforeTransmit hook) ----------
+
+TEST(HamFrame, TransmitHookBlocksOwnAndForwardedFrames) {
+  Harness h;
+  h.d.tx_allowed = false;                       // e.g. active frequency outside the segment
+  h.receive(frame(hdr(1, 2), 0, {}, block("LB1XX"), opPayload("LA8DKA", 20)));
+  EXPECT_EQ(h.d.n_recv, 1);                     // receiving still works
+  Packet* own = h.d.obtainNewPacket();
+  ASSERT_NE(own, nullptr);
+  own->header = hdr(1, 2);
+  Bytes pl = opPayload("LA8DKA", 30);
+  memcpy(own->payload, pl.data(), pl.size()); own->payload_len = pl.size();
+  h.d.sendPacket(own, 1);
+  h.run(40);
+  EXPECT_EQ(h.radio.tx.size(), 0u);             // neither the forward nor our own packet went out
+  EXPECT_EQ(h.d.getNumHamTxBlocked(), 2u);
+  EXPECT_EQ(h.mgr.getOutboundTotal(), 0);       // dropped, not left in the queue
+
+  h.d.tx_allowed = true;                        // settings fixed: transmitting works again
+  h.receive(frame(hdr(1, 2), 0, {}, block("LB1XX"), opPayload("LA8DKA", 21)));
+  h.run(40);
+  EXPECT_EQ(h.radio.tx.size(), 1u);
+  EXPECT_EQ(h.d.getNumHamTxBlocked(), 2u);
 }

@@ -102,6 +102,28 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
 
 uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
   ClientInfo* client = NULL;
+#ifdef HAM_MODE
+  // Spec 4.2: no password. HMAC (K_dm from S) has already proved the sender holds the key.
+  // Key in ACL: its stored role. Unknown key: temporary guest entry, like a guest login today.
+  (void) data;
+  client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+  if (client == NULL) {
+    client = acl.putClient(sender, 0, true);   // shared (guest) entry, may be evicted when the list is full
+    if (client == NULL) return 0;
+    if (sender_timestamp <= client->last_timestamp) {
+      MESH_DEBUG_PRINTLN("Possible login replay attack!");
+      return 0;
+    }
+    client->last_timestamp = sender_timestamp;
+    if (client->permissions == 0 || client->shared_login) {
+      client->permissions &= ~PERM_ACL_ROLE_MASK;
+      client->permissions |= PERM_ACL_GUEST;
+      client->shared_login = true;
+    }
+    memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
+    MESH_DEBUG_PRINTLN("Login as guest (key not in ACL)");
+  }
+#else
   if (data[0] == 0) {   // blank password, just check if sender is in ACL
     client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
     if (client == NULL) {
@@ -146,6 +168,7 @@ uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secr
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
   }
+#endif
   client->last_activity = getRTCClock()->getCurrentTime();
 
   if (is_flood) {
@@ -621,7 +644,12 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 
       if (pkt->getPayloadType() == PAYLOAD_TYPE_PATH || pkt->getPayloadType() == PAYLOAD_TYPE_REQ ||
           pkt->getPayloadType() == PAYLOAD_TYPE_RESPONSE || pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) {
+#ifdef HAM_MODE
+        { uint8_t o = pkt->getHamOpLen();   // dest/src follow the OP block (spec 1.4)
+          f.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[o + 1], (uint32_t)pkt->payload[o]); }
+#else
         f.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[1], (uint32_t)pkt->payload[0]);
+#endif
       } else {
         f.printf("\n");
       }
@@ -646,7 +674,12 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
 
       if (pkt->getPayloadType() == PAYLOAD_TYPE_PATH || pkt->getPayloadType() == PAYLOAD_TYPE_REQ ||
           pkt->getPayloadType() == PAYLOAD_TYPE_RESPONSE || pkt->getPayloadType() == PAYLOAD_TYPE_TXT_MSG) {
+#ifdef HAM_MODE
+        { uint8_t o = pkt->getHamOpLen();   // dest/src follow the OP block (spec 1.4)
+          f.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[o + 1], (uint32_t)pkt->payload[o]); }
+#else
         f.printf(" [%02X -> %02X]\n", (uint32_t)pkt->payload[1], (uint32_t)pkt->payload[0]);
+#endif
       } else {
         f.printf("\n");
       }
@@ -707,9 +740,19 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
     uint8_t reply_len;
 
     reply_path_len = 0xFF;
+#ifdef HAM_MODE
+    // explicit type field after the timestamp (spec 6.4): 0x00 login, never a password
+    if (len >= 5 && data[4] == 0x00) {
+      reply_len = handleLoginReq(sender, secret, timestamp, &data[4], packet->isRouteFlood());
+    } else if (len < 5 || data[4] > ANON_REQ_TYPE_BASIC) {
+      n_ham_login_rejected++;   // e.g. an old companion sending password text
+      reply_len = 0;
+    } else if (data[4] == ANON_REQ_TYPE_REGIONS && packet->isRouteDirect()) {
+#else
     if (data[4] == 0 || data[4] >= ' ') {   // is password, ie. a login request
       reply_len = handleLoginReq(sender, secret, timestamp, &data[4], packet->isRouteFlood());
     } else if (data[4] == ANON_REQ_TYPE_REGIONS && packet->isRouteDirect()) {
+#endif
       reply_len = handleAnonRegionsReq(sender, timestamp, &data[5]);
     } else if (data[4] == ANON_REQ_TYPE_OWNER && packet->isRouteDirect()) {
       reply_len = handleAnonOwnerReq(sender, timestamp, &data[5]);
@@ -870,7 +913,13 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
+#ifdef HAM_MODE
+        // Version 1: administration only locally over USB/serial (remote admin comes in V2, spec 4.4)
+        (void) command;
+        strcpy(reply, "Err - remote CLI off (ham V1: USB only)");
+#else
         handleCommand(sender_timestamp, command, reply);
+#endif
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1016,6 +1065,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   last_read_time = 0;
   set_radio_at = revert_radio_at = 0;
   _logging = false;
+#ifdef HAM_MODE
+  ham_radio_ok = false;   // nothing is sent until begin() has checked the radio settings
+  ham_active_freq = ham_active_bw = 0;
+  n_ham_login_rejected = 0;
+#endif
   region_load_active = false;
   recv_pkt_region = NULL;
 
@@ -1113,7 +1167,17 @@ void MyMesh::begin(FILESYSTEM *fs) {
   }
 #endif
 
+#ifdef HAM_MODE
+  hamApplyRadio(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);   // TX blocked if outside the segment
+  hamUpdateStation();                                            // silent without a callsign
+  {
+    char status[160];
+    formatHamStatus(status);
+    Serial.printf("HAM-%s: %s\n", mesh::ham::region().code, status);
+  }
+#else
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+#endif
   radio_driver.setTxPower(_prefs.tx_power_dbm);
 
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
@@ -1417,10 +1481,66 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
     }
+#ifdef HAM_MODE
+  } else if (strcmp(command, "ham status") == 0) {
+    formatHamStatus(reply);
+  } else {
+    _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
+    bool had = hasHamStation();
+    hamUpdateStation();   // 'set name' and 'set advert.loc' can change the callsign (spec 3.2)
+    if (memcmp(command, "set name ", 9) == 0 && memcmp(reply, "OK", 2) == 0 && !hasHamStation()) {
+      strcpy(reply, "OK - WAITING: no callsign in name, node is silent");
+    } else if (had && !hasHamStation()) {
+      strcpy(reply, "OK - WAITING: callsign no longer in advert name, node is silent");
+    }
+  }
+}
+
+void MyMesh::hamUpdateStation() {
+  mesh::ham::Callsign cs;
+  size_t limit = mesh::ham::advertNameLimit(_prefs.advert_loc_policy != ADVERT_LOC_NONE);
+  if (mesh::ham::fromNodeName(_prefs.node_name, limit, mesh::ham::region(), cs)) {
+    setHamStation(cs);
+  } else {
+    clearHamStation();   // nothing is sent, not even adverts (spec 3.3)
+  }
+}
+
+void MyMesh::hamApplyRadio(float freq, float bw, uint8_t sf, uint8_t cr) {
+  ham_active_freq = freq;
+  ham_active_bw = bw;
+  // Receiving is always allowed, so the radio is set even when TX is blocked.
+  ham_radio_ok = mesh::ham::checkRadio(mesh::ham::region(), freq, bw) == mesh::ham::RADIO_OK;
+  radio_driver.setParams(freq, bw, sf, cr);
+}
+
+void MyMesh::formatHamStatus(char* reply) {
+  const mesh::ham::HamRegion& reg = mesh::ham::region();
+  char call[24];
+  if (hasHamStation()) {
+    mesh::ham::Callsign cs;
+    mesh::ham::decodeBlock(ham_stn, ham_stn_len, cs);
+    if (cs.ssid) sprintf(call, "%s-%d", cs.call, (int)cs.ssid); else strcpy(call, cs.call);
+  }
+  char f[16], b[16];
+  strcpy(f, StrHelper::ftoa3(ham_active_freq));
+  strcpy(b, StrHelper::ftoa3(ham_active_bw));
+  const char* state = !hasHamStation() ? "WAITING: no callsign"
+                    : !ham_radio_ok   ? "WAITING: frequency outside segment"
+                    : "TX on";
+  // 160 chars max (CLI reply limit)
+  snprintf(reply, 160, "%s, call %s, %s MHz %s kHz, seg %lu-%lu kHz, rej rx %lu tx %lu/%lu/%lu/%lu login %lu",
+    state, hasHamStation() ? call : "-", f, b,
+    (unsigned long)(reg.seg_low_hz / 1000), (unsigned long)(reg.seg_high_hz / 1000),
+    (unsigned long)getNumHamRxRejected(), (unsigned long)getNumHamTxBlocked(), (unsigned long)getNumHamTxNoStation(),
+    (unsigned long)getNumHamTxTooLong(), (unsigned long)getNumHamFwdTooLong(), (unsigned long)n_ham_login_rejected);
+}
+#else
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
 }
+#endif
 
 void MyMesh::loop() {
 #ifdef WITH_BRIDGE
@@ -1445,13 +1565,21 @@ void MyMesh::loop() {
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
     set_radio_at = 0;                                     // clear timer
+#ifdef HAM_MODE
+    hamApplyRadio(pending_freq, pending_bw, pending_sf, pending_cr);
+#else
     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+#endif
     MESH_DEBUG_PRINTLN("Temp radio params");
   }
 
   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
     revert_radio_at = 0;                                        // clear timer
+#ifdef HAM_MODE
+    hamApplyRadio(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+#else
     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+#endif
     MESH_DEBUG_PRINTLN("Radio params restored");
   }
 
