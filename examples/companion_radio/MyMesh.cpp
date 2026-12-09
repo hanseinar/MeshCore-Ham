@@ -6,6 +6,13 @@
 #endif
 #include <Mesh.h>
 
+#ifdef HAM_MODE
+  // default radio of the _ham builds must be inside the segment (the runtime check would
+  // otherwise block TX on a fresh node, spec 6.1)
+  static_assert(LORA_FREQ > 433.6 && LORA_FREQ < 434.0, "HAM_MODE: LORA_FREQ outside 433.6-434.0 MHz");
+  static_assert(LORA_BW <= 125.0, "HAM_MODE: LORA_BW over 125 kHz");
+#endif
+
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
 #define CMD_SEND_CHANNEL_TXT_MSG      3
@@ -526,9 +533,14 @@ void MyMesh::onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32
                                const char *text, char* reply) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
   if (from.isRemoteCLIAllowed()) {
+#ifdef HAM_MODE
+    // Version 1: administration only locally over BLE/USB (remote admin comes in V2, spec 4.4, 6.5)
+    strcpy(reply, "Err - remote CLI off (ham V1: USB only)");
+#else
     if (!handleCommand(text, sender_timestamp, reply)) {
       strcat(reply, "Unknown command");   // reply may have cmd prefix from 'text'
     }
+#endif
   } else {
     queueMessage(from, TXT_TYPE_CLI_COMMAND, pkt, sender_timestamp, NULL, 0, text);
   }
@@ -899,6 +911,10 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
+#ifdef HAM_MODE
+  ham_radio_ok = false;   // nothing is sent until begin() has checked the radio settings
+  n_ham_cmd_refused = 0;
+#endif
 
   // defaults
   _prefs.airtime_factor = 1.0;
@@ -994,6 +1010,10 @@ void MyMesh::begin() {
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
+#ifdef HAM_MODE
+  hamCheckRadio();      // TX blocked if outside the segment (spec 6.1); receiving is always allowed
+  hamUpdateStation();   // silent without a callsign in the node name (spec 3.3)
+#endif
 
   board.attachDynamicPrefs(_prefs.getCustom());
 
@@ -1019,7 +1039,12 @@ struct FreqRange {
 };
 
 static FreqRange repeat_freq_ranges[] = {
-  #ifdef ALLOWED_REPEAT_FREQ_RANGE
+  #if defined(HAM_MODE)
+  // client repeat only inside the segment (spec 6.1, 7.2), in kHz, taken from the region
+  // profile instead of ALLOWED_REPEAT_FREQ_RANGE, so no country values sit in build flags.
+  // (REGION_NO is a constant-initialized const object, so this is safe at static init.)
+  { mesh::ham::region().seg_low_hz / 1000, mesh::ham::region().seg_high_hz / 1000 }
+  #elif defined(ALLOWED_REPEAT_FREQ_RANGE)
   ALLOWED_REPEAT_FREQ_RANGE
   #else
   { 433000, 433000 },
@@ -1042,6 +1067,9 @@ void MyMesh::startInterface(BaseSerialInterface &serial) {
 }
 
 void MyMesh::handleCmdFrame(size_t len) {
+#ifdef HAM_MODE
+  if (hamFilterCmdFrame(len)) return;   // spec 7.5
+#endif
   if (cmd_frame[0] == CMD_DEVICE_QUERY && len >= 2) { // sent when app establishes connection
     app_target_ver = cmd_frame[1];                    // which version of protocol does app understand
 
@@ -1055,7 +1083,14 @@ void MyMesh::handleCmdFrame(size_t len) {
     memset(&out_frame[i], 0, 12);
     strcpy((char *)&out_frame[i], FIRMWARE_BUILD_DATE);
     i += 12;
+#ifdef HAM_MODE
+    // spec 6.6: mode shown without a new field, so ordinary apps do not break. The version
+    // field (20 bytes) is full with the CI version string; the board name field has room.
+    memset(&out_frame[i], 0, 40);
+    snprintf((char *)&out_frame[i], 40, "%s HAM-%s", board.getManufacturerName(), mesh::ham::region().code);
+#else
     StrHelper::strzcpy((char *)&out_frame[i], board.getManufacturerName(), 40);
+#endif
     i += 40;
     StrHelper::strzcpy((char *)&out_frame[i], FIRMWARE_VERSION, 20);
     i += 20;
@@ -1250,9 +1285,26 @@ void MyMesh::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SET_ADVERT_NAME && len >= 2) {
     int nlen = len - 1;
     if (nlen > sizeof(_prefs.node_name) - 1) nlen = sizeof(_prefs.node_name) - 1; // max len
+#ifdef HAM_MODE
+    {
+      // spec 3.3, 3.8: a name without a valid callsign is refused and not stored, so the
+      // app shows that something is wrong
+      char name[sizeof(_prefs.node_name)];
+      memcpy(name, &cmd_frame[1], nlen);
+      name[nlen] = 0;
+      if (!mesh::ham::nameHasCallsign(name, _prefs.advert_loc_policy != ADVERT_LOC_NONE, mesh::ham::region())) {
+        n_ham_cmd_refused++;
+        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+        return;
+      }
+    }
+#endif
     memcpy(_prefs.node_name, &cmd_frame[1], nlen);
     _prefs.node_name[nlen] = 0; // null terminator
     savePrefs();
+#ifdef HAM_MODE
+    hamUpdateStation();
+#endif
     writeOKFrame();
   } else if (cmd_frame[0] == CMD_SET_ADVERT_LATLON && len >= 9) {
     int32_t lat, lon, alt = 0;
@@ -1380,8 +1432,15 @@ void MyMesh::handleCmdFrame(size_t len) {
         pkt->header |= ROUTE_TYPE_FLOOD; // would normally be sent in this mode
 
         out_frame[0] = RESP_CODE_EXPORT_CONTACT;
+#ifdef HAM_MODE
+        // with our own STN, so the frame passes the receive filter when imported elsewhere (spec 1.5)
+        uint8_t out_len = (uint8_t) hamWriteOwnFrame(pkt, &out_frame[1]);
+        releasePacket(pkt); // undo the obtainNewPacket()
+        if (out_len == 0) { writeErrFrame(ERR_CODE_BAD_STATE); return; }
+#else
         uint8_t out_len = pkt->writeTo(&out_frame[1]);
         releasePacket(pkt); // undo the obtainNewPacket()
+#endif
         _serial->writeFrame(out_frame, out_len + 1);
       } else {
         writeErrFrame(ERR_CODE_TABLE_FULL); // Error
@@ -1429,6 +1488,13 @@ void MyMesh::handleCmdFrame(size_t len) {
 
     if (repeat && !isValidClientRepeatFreq(freq)) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+#ifdef HAM_MODE
+    } else if (mesh::ham::checkRadio(mesh::ham::region(), (float)freq / 1000.0, (float)bw / 1000.0) != mesh::ham::RADIO_OK) {
+      // spec 6.1: the whole signal (f +- BW/2 + margin) must be inside the segment. Not stored.
+      MESH_DEBUG_PRINTLN("Error: CMD_SET_RADIO_PARAMS outside ham segment: f=%d, bw=%d", freq, bw);
+      n_ham_cmd_refused++;
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+#endif
     } else if (freq >= 150000 && freq <= 2500000 && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7000 &&
         bw <= 500000) {
       _prefs.sf = sf;
@@ -1439,6 +1505,9 @@ void MyMesh::handleCmdFrame(size_t len) {
       savePrefs();
 
       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+#ifdef HAM_MODE
+      hamCheckRadio();
+#endif
       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
                          (uint32_t)cr);
 
@@ -1477,6 +1546,20 @@ void MyMesh::handleCmdFrame(size_t len) {
     memcpy(&out_frame[i], &af, 4); i += 4;
     _serial->writeFrame(out_frame, i);
   } else if (cmd_frame[0] == CMD_SET_OTHER_PARAMS) {
+#ifdef HAM_MODE
+    if (len >= 4) {
+      // with a position the advert sends only 23 name bytes (spec 3.2): refuse a change that
+      // would push the callsign out of the advert and make the node silent
+      const mesh::ham::HamRegion& reg = mesh::ham::region();
+      bool had = mesh::ham::nameHasCallsign(_prefs.node_name, _prefs.advert_loc_policy != ADVERT_LOC_NONE, reg);
+      bool will = mesh::ham::nameHasCallsign(_prefs.node_name, cmd_frame[3] != ADVERT_LOC_NONE, reg);
+      if (had && !will) {
+        n_ham_cmd_refused++;
+        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+        return;
+      }
+    }
+#endif
     _prefs.manual_add_contacts = cmd_frame[1];
     if (len >= 3) {
       _prefs.telemetry_mode_base = cmd_frame[2] & 0x03; // v5+
@@ -1491,6 +1574,9 @@ void MyMesh::handleCmdFrame(size_t len) {
       }
     }
     savePrefs();
+#ifdef HAM_MODE
+    hamUpdateStation();
+#endif
     writeOKFrame();
   } else if (cmd_frame[0] == CMD_SET_PATH_HASH_MODE && cmd_frame[1] == 0 && len >= 3) {
     if (cmd_frame[2] >= 3) {
@@ -2053,6 +2139,74 @@ void MyMesh::handleCmdFrame(size_t len) {
   }
 }
 
+#ifdef HAM_MODE
+void MyMesh::hamUpdateStation() {
+  mesh::ham::Callsign cs;
+  if (mesh::ham::nameHasCallsign(_prefs.node_name, _prefs.advert_loc_policy != ADVERT_LOC_NONE, mesh::ham::region(), &cs)) {
+    setHamStation(cs);
+  } else {
+    clearHamStation();   // nothing is sent, not even adverts (spec 3.3)
+  }
+}
+
+void MyMesh::hamCheckRadio() {
+  ham_radio_ok = mesh::ham::checkRadio(mesh::ham::region(), _prefs.freq, _prefs.bw) == mesh::ham::RADIO_OK;
+}
+
+/*
+ * Spec 7.5, before any other command handling. true = refused here, error frame written.
+ *   - raw data / raw packet: never (ERR_CODE_UNSUPPORTED_CMD)
+ *   - commands that transmit: need a callsign and radio settings inside the segment
+ *     (ERR_CODE_BAD_STATE), so the app shows an error instead of a message that never goes out
+ *   - ANON_REQ data that is neither a login nor a known type (ERR_CODE_ILLEGAL_ARG)
+ */
+bool MyMesh::hamFilterCmdFrame(size_t len) {
+  if (len == 0) return false;
+  mesh::ham::CmdClass c = mesh::ham::companionCmdClass(cmd_frame[0], len);
+  if (c == mesh::ham::CMD_REJECT) {
+    n_ham_cmd_refused++;
+    writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
+    return true;
+  }
+  if (c == mesh::ham::CMD_TX && (!hasHamStation() || !ham_radio_ok)) {
+    n_ham_cmd_refused++;
+    writeErrFrame(ERR_CODE_BAD_STATE);
+    return true;
+  }
+  if (cmd_frame[0] == CMD_SEND_ANON_REQ && len > 1 + PUB_KEY_SIZE) {
+    uint8_t tmp[MAX_FRAME_SIZE];
+    if (mesh::ham::translateAnonReq(&cmd_frame[1 + PUB_KEY_SIZE], len - (1 + PUB_KEY_SIZE), tmp, sizeof(tmp)) == 0) {
+      n_ham_cmd_refused++;
+      writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+      return true;
+    }
+  }
+  return false;
+}
+
+void MyMesh::formatHamStatus(char* reply) {
+  const mesh::ham::HamRegion& reg = mesh::ham::region();
+  char call[24];
+  if (hasHamStation()) {
+    mesh::ham::Callsign cs;
+    mesh::ham::decodeBlock(ham_stn, ham_stn_len, cs);
+    if (cs.ssid) sprintf(call, "%s-%d", cs.call, (int)cs.ssid); else strcpy(call, cs.call);
+  }
+  char f[16], b[16];
+  strcpy(f, StrHelper::ftoa3(_prefs.freq));
+  strcpy(b, StrHelper::ftoa3(_prefs.bw));
+  const char* state = !hasHamStation() ? "WAITING: no callsign"
+                    : !ham_radio_ok   ? "WAITING: frequency outside segment"
+                    : "TX on";
+  // 160 chars max (CLI reply limit)
+  snprintf(reply, 160, "%s, call %s, %s MHz %s kHz, seg %lu-%lu kHz, rej rx %lu tx %lu/%lu/%lu auth %lu cmd %lu",
+    state, hasHamStation() ? call : "-", f, b,
+    (unsigned long)(reg.seg_low_hz / 1000), (unsigned long)(reg.seg_high_hz / 1000),
+    (unsigned long)getNumHamRxRejected(), (unsigned long)getNumHamTxBlocked(), (unsigned long)getNumHamTxNoStation(),
+    (unsigned long)getNumHamTxTooLong(), (unsigned long)getNumHamAuthFail(), (unsigned long)n_ham_cmd_refused);
+}
+#endif
+
 static bool save_filter(const ContactInfo& c) {
   return c.type != ADV_TYPE_NONE;   // don't save the transient/anon entries
 }
@@ -2104,9 +2258,19 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
   if (memcmp(command, "set name ", 9) == 0) {
+#ifdef HAM_MODE
+    if (AdvertDataParser::isValidName(&command[9])
+        && !mesh::ham::nameHasCallsign(&command[9], _prefs.advert_loc_policy != ADVERT_LOC_NONE, mesh::ham::region())) {
+      strcpy(reply, "Err - no callsign in name (ham mode), not stored");   // spec 3.3
+      return true;
+    }
+#endif
     if (AdvertDataParser::isValidName(&command[9])) {
       StrHelper::strncpy(_prefs.node_name, &command[9], sizeof(_prefs.node_name));
       savePrefs();
+#ifdef HAM_MODE
+      hamUpdateStation();
+#endif
       strcpy(reply, "OK");
     } else {
       strcpy(reply, "Error, bad chars");
@@ -2224,9 +2388,19 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
   if (strcmp(command, "ver") == 0) {
+#ifdef HAM_MODE
+    sprintf(reply, "%s HAM-%s (Build: %s)", FIRMWARE_VERSION, mesh::ham::region().code, FIRMWARE_BUILD_DATE);
+#else
     sprintf(reply, "%s (Build: %s)", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+#endif
     return true;
   }
+#ifdef HAM_MODE
+  if (strcmp(command, "ham status") == 0) {
+    formatHamStatus(reply);
+    return true;
+  }
+#endif
 
   if (memcmp(command, "set adc.multiplier ", 19) == 0) {   // same as CommonCLI
     float mult = atof(&command[19]);

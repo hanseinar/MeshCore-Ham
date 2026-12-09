@@ -35,7 +35,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: [LilyGo_T-Echo_repeater_ham, Tbeam_SX1262_repeater_ham]
+        env:
+          - LilyGo_T-Echo_repeater_ham
+          - Tbeam_SX1262_repeater_ham
+          - LilyGo_T-Echo_companion_radio_ble_ham
+          - LilyGo_T-Echo_companion_radio_usb_ham
+          - Tbeam_SX1262_companion_radio_ble_ham
     steps:
       - uses: actions/checkout@v4
       - name: Setup Build Environment
@@ -47,7 +52,7 @@ jobs:
       - name: No encryption functions in the firmware (test H4)
         run: |
           ELF=.pio/build/${{ matrix.env }}/firmware.elf
-          if [ "${{ matrix.env }}" = "Tbeam_SX1262_repeater_ham" ]; then NM=$(ls ~/.platformio/packages/toolchain-xtensa-esp32/bin/*-nm | head -1); else NM=$(ls ~/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-nm | head -1); fi
+          if [[ "${{ matrix.env }}" == Tbeam_* ]]; then NM=$(ls ~/.platformio/packages/toolchain-xtensa-esp32/bin/*-nm | head -1); else NM=$(ls ~/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-nm | head -1); fi
           echo "nm: $NM"
           if "$NM" -C "$ELF" | grep -E 'mesh::Utils::(encrypt|decrypt|encryptThenMAC|MACThenDecrypt)\('; then
             echo "encryption function found in ham firmware"; exit 1

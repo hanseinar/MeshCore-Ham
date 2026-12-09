@@ -33,6 +33,12 @@
 #include <helpers/StaticPoolPacketManager.h>
 #include <target.h>
 
+#ifdef HAM_MODE
+  #include <helpers/ham/HamCallsign.h>
+  #include <helpers/ham/HamPolicy.h>
+  #include <helpers/ham/HamCompanion.h>
+#endif
+
 /* ---------------------------------- CONFIGURATION ------------------------------------- */
 
 #ifndef LORA_FREQ
@@ -164,6 +170,9 @@ protected:
   uint32_t calcFloodTimeoutMillisFor(uint32_t pkt_airtime_millis) const override;
   uint32_t calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t path_len) const override;
   void onSendTimeout() override;
+#ifdef HAM_MODE
+  bool hamTransmitAllowed() const override { return ham_radio_ok; }   // last guard before every TX (spec 6.1)
+#endif
 
   // DataStoreHost methods
   bool onContactLoaded(const ContactInfo& contact) override { return addContact(contact); }
@@ -210,6 +219,14 @@ private:
   bool handleCommand(const char* text, uint32_t sender_timestamp, char* reply);
   void checkSerialInterface();
   bool isValidClientRepeatFreq(uint32_t f) const;
+#ifdef HAM_MODE
+  bool ham_radio_ok;               // stored radio settings pass the segment check (spec 6.1)
+  uint32_t n_ham_cmd_refused;      // app commands refused by the ham filter (spec 7.5)
+  void hamUpdateStation();         // callsign from node name -> STN, or silent (spec 3.2, 3.3)
+  void hamCheckRadio();            // spec 6.1 check of _prefs.freq/_prefs.bw
+  bool hamFilterCmdFrame(size_t len);   // true = refused here, error frame written
+  void formatHamStatus(char* reply);
+#endif
 
   // helpers, short-cuts
   void saveChannels() { _store->saveChannels(this); }
