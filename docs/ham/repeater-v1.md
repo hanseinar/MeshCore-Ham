@@ -14,7 +14,7 @@ watchdog, spec chapter 5, come in version 2).
 | Packets | VER_4 only, no encryption, OP and STN callsign blocks (spec 1) |
 | Callsign | first whole word in the node name that is a valid callsign, e.g. `LA8DKA-4 Test`. Must be within the part of the name the advert sends (23 chars if the advert can carry a position, else 31). Without it the node transmits **nothing** |
 | STN | every frame the node sends, own or forwarded, carries its own callsign as STN |
-| Radio | default 433.900 MHz, 62.5 kHz, SF8, CR5. The whole signal must be inside 433.600–434.000 MHz with 5 kHz margin. Checked at start, in `set radio`, `set freq`, `tempradio`, and before every transmission. Outside: TX blocked, receive still works |
+| Radio | default 433.650 MHz, 62.5 kHz, SF8, CR8 (the "EU 433 (Narrow)" preset in the MeshCore apps). The whole signal must be inside 433.600–434.000 MHz with 5 kHz margin. Checked at start, in `set radio`, `set freq`, `tempradio`, and before every transmission. Outside: TX blocked, receive still works |
 | Admin | **only locally over USB/serial**. CLI commands received over radio are answered with `Err - remote CLI off (ham V1: USB only)` |
 | Login | no password. ANON_REQ type `0x00`: key in the access list gets its stored role, unknown key becomes a temporary guest (status, neighbours, owner info, battery telemetry). Password text is refused |
 | Passwords | `password`, `set/get guest.password`, `set/get ro.password` give an error |
@@ -23,7 +23,7 @@ watchdog, spec chapter 5, come in version 2).
 
 Serial terminal at 115200 baud. The node prints at start:
 
-    HAM-NO: WAITING: no callsign, call -, 433.900 MHz 62.500 kHz, seg 433600-434000 kHz, ...
+    HAM-NO: WAITING: no callsign, call -, 433.65 MHz 62.5 kHz, seg 433600-434000 kHz, ...
 
 Set a name with a callsign (no reboot needed):
 
