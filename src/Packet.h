@@ -2,6 +2,10 @@
 
 #include <MeshCore.h>
 
+#ifdef HAM_MODE
+  #include "helpers/ham/HamCallsign.h"
+#endif
+
 namespace mesh {
 
 // Packet::header values
@@ -34,7 +38,14 @@ namespace mesh {
 #define PAYLOAD_VER_1       0x00   // 1-byte src/dest hashes, 2-byte MAC
 #define PAYLOAD_VER_2       0x01   // FUTURE (eg. 2-byte hashes, 4-byte MAC ??)
 #define PAYLOAD_VER_3       0x02   // FUTURE
-#define PAYLOAD_VER_4       0x03   // FUTURE
+#define PAYLOAD_VER_4       0x03   // FUTURE (amateur radio mode, HAM_MODE)
+
+#ifdef HAM_MODE
+  // Amateur mode frame (spec 1.3):
+  //   header | transport(0/4) | path_len | path | STN block | payload (starts with OP block)
+  // Only VER_4 is sent and accepted. STN is set by whoever transmits the frame.
+  #define HAM_PAYLOAD_VER   PAYLOAD_VER_4
+#endif
 
 /**
  * \brief  The fundamental transmission unit.
@@ -49,6 +60,19 @@ public:
   uint8_t path[MAX_PATH_SIZE];
   uint8_t payload[MAX_PACKET_PAYLOAD];
   int8_t _snr;
+#ifdef HAM_MODE
+  uint8_t stn[HAM_CALL_BLOCK_MAX];   // STN block as on air (lenssid + call), spec 1.3
+  uint8_t stn_len;                    // bytes in 'stn', 0 = not set
+
+  /**
+   * \brief  Wire length of this frame if 'stn_block_len' bytes of STN are used.
+   *         May exceed MAX_TRANS_UNIT; the caller decides.
+   */
+  int getFrameLengthWith(int stn_block_len) const;
+
+  /** \returns true if type is one that amateur mode may send or accept (not RAW_CUSTOM or unknown) */
+  static bool isHamPayloadType(uint8_t type);
+#endif
 
   /**
    * \brief calculate the hash of payload + type
@@ -93,6 +117,7 @@ public:
 
   /**
    * \returns  the encoded/wire format length of this packet
+   *          (HAM_MODE: includes the STN block, 1 byte if not set)
    */
   int getRawLength() const;
 
@@ -100,6 +125,8 @@ public:
    * \brief  save entire packet as a blob
    * \param dest  (OUT) destination buffer (assumed to be MAX_MTU_SIZE)
    * \returns  the packet length
+   *          HAM_MODE: 0 if the frame would exceed MAX_TRANS_UNIT. A packet without STN
+   *          is written with an empty STN block (one 0x00 byte), which readFrom() rejects.
    */
   uint8_t writeTo(uint8_t dest[]) const;
 
@@ -107,6 +134,9 @@ public:
    * \brief  restore this packet from a blob (as created using writeTo())
    * \param  src  (IN) buffer containing blob
    * \param  len  the packet length (as returned by writeTo())
+   *         HAM_MODE: this is the amateur mode receive filter (spec 1.5). Returns false for
+   *         any version other than VER_4, RAW_CUSTOM and unknown types, missing or invalid
+   *         STN or OP block, and bad or truncated length fields.
    */
   bool readFrom(const uint8_t src[], uint8_t len);
 };

@@ -31,8 +31,16 @@ add_library(ham_core STATIC
   ${CRYPTO}/Crypto.cpp ${CRYPTO}/Hash.cpp ${CRYPTO}/SHA256.cpp
   ${ROOT}/src/helpers/ham/HamCrypto.cpp
   ${ROOT}/src/helpers/ham/HamCallsign.cpp
-  ${ROOT}/src/helpers/ham/HamRegion.cpp)
-target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRYPTO})
+  ${ROOT}/src/helpers/ham/HamRegion.cpp
+  ${ROOT}/src/Packet.cpp
+  ${ROOT}/src/Dispatcher.cpp
+  ${ROOT}/src/helpers/StaticPoolPacketManager.cpp)
+# Stream.h is the only Arduino header Packet/Dispatcher need. It is copied to its own
+# directory so the other mocks (fake SHA256.h, Identity.h, Utils.h) cannot shadow real ones.
+configure_file(${ROOT}/test/mocks/Stream.h ${CMAKE_CURRENT_BINARY_DIR}/stream_mock/Stream.h COPYONLY)
+target_include_directories(ham_core PUBLIC ${ROOT}/src ${ROOT}/lib/ed25519 ${CRYPTO}
+  ${CMAKE_CURRENT_BINARY_DIR}/stream_mock)
+target_compile_definitions(ham_core PUBLIC HAM_MODE=1)
 
 enable_testing()
 file(GLOB HAM_TEST_DIRS LIST_DIRECTORIES true ${ROOT}/test/test_ham_*)

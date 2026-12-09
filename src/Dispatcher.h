@@ -139,6 +139,15 @@ protected:
   MillisecondClock* _ms;
   uint16_t _err_flags;
 
+#ifdef HAM_MODE
+  uint8_t ham_stn[HAM_CALL_BLOCK_MAX];   // own STN block, written into every frame we transmit
+  uint8_t ham_stn_len;                    // 0 = no valid callsign: nothing is transmitted (spec 3.3)
+  uint32_t n_ham_rx_rejected;             // frames failing the receive filter (spec 1.5)
+  uint32_t n_ham_tx_too_long;             // frames over MAX_TRANS_UNIT with own STN (spec 1.3)
+  uint32_t n_ham_tx_no_stn;               // dropped because no own callsign is set
+  uint32_t n_ham_tx_invalid;              // dropped because frame fails our own receive filter
+#endif
+
   Dispatcher(Radio& radio, MillisecondClock& ms, PacketManager& mgr)
     : _radio(&radio), _ms(&ms), _mgr(&mgr)
   {
@@ -153,6 +162,10 @@ protected:
     tx_budget_ms = 0;
     last_budget_update = 0;
     duty_cycle_window_ms = 3600000;
+#ifdef HAM_MODE
+    ham_stn_len = 0;
+    n_ham_rx_rejected = n_ham_tx_too_long = n_ham_tx_no_stn = n_ham_tx_invalid = 0;
+#endif
   }
 
   virtual DispatcherAction onRecvPacket(Packet* pkt) = 0;
@@ -198,6 +211,28 @@ public:
   unsigned long futureMillis(int millis_from_now) const;
 
   bool tryParsePacket(Packet* pkt, const uint8_t* raw, int len);
+
+#ifdef HAM_MODE
+  /**
+   * \brief  Set the callsign written as STN in every frame this node transmits (spec 1.3, 1.5).
+   *         Own packets and forwarded packets both get this STN.
+   * \returns false (and clears STN, so nothing is sent) if 'cs' is not a valid callsign block.
+   */
+  bool setHamStation(const ham::Callsign& cs);
+  void clearHamStation() { ham_stn_len = 0; }
+  bool hasHamStation() const { return ham_stn_len > 0; }
+
+  /**
+   * \brief  true if 'pkt', with 'extra_path_bytes' more path and our own STN, fits in
+   *         MAX_TRANS_UNIT. For Mesh to check before forwarding (spec 1.3).
+   */
+  bool hamFitsFrame(const Packet* pkt, int extra_path_bytes = 0) const;
+
+  uint32_t getNumHamRxRejected() const { return n_ham_rx_rejected; }
+  uint32_t getNumHamTxTooLong() const { return n_ham_tx_too_long; }
+  uint32_t getNumHamTxNoStation() const { return n_ham_tx_no_stn; }
+  uint32_t getNumHamTxInvalid() const { return n_ham_tx_invalid; }
+#endif
 
 private:
   void checkRecv();

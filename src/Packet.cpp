@@ -8,6 +8,9 @@ Packet::Packet() {
   header = 0;
   path_len = 0;
   payload_len = 0;
+#ifdef HAM_MODE
+  stn_len = 0;
+#endif
 }
 
 bool Packet::isValidPathLen(uint8_t path_len) {
@@ -34,9 +37,23 @@ uint8_t Packet::copyPath(uint8_t* dest, const uint8_t* src, uint8_t path_len) {
   return path_len;
 }
 
+#ifdef HAM_MODE
+bool Packet::isHamPayloadType(uint8_t type) {
+  return type <= PAYLOAD_TYPE_CONTROL;   // 0x00..0x0B; 0x0C-0x0E unknown, 0x0F RAW_CUSTOM
+}
+
+int Packet::getFrameLengthWith(int stn_block_len) const {
+  return 2 + (hasTransportCodes() ? 4 : 0) + getPathByteLen() + stn_block_len + payload_len;
+}
+
+int Packet::getRawLength() const {
+  return getFrameLengthWith(stn_len > 0 ? stn_len : 1);
+}
+#else
 int Packet::getRawLength() const {
   return 2 + getPathByteLen() + payload_len + (hasTransportCodes() ? 4 : 0);
 }
+#endif
 
 void Packet::calculatePacketHash(uint8_t* hash) const {
   SHA256 sha;
@@ -49,6 +66,68 @@ void Packet::calculatePacketHash(uint8_t* hash) const {
   sha.finalize(hash, MAX_HASH_SIZE);
 }
 
+#ifdef HAM_MODE
+uint8_t Packet::writeTo(uint8_t dest[]) const {
+  if (getRawLength() > MAX_TRANS_UNIT || payload_len > MAX_PACKET_PAYLOAD || !isValidPathLen(path_len)) return 0;
+  int i = 0;
+  dest[i++] = header;
+  if (hasTransportCodes()) {
+    memcpy(&dest[i], &transport_codes[0], 2); i += 2;
+    memcpy(&dest[i], &transport_codes[1], 2); i += 2;
+  }
+  dest[i++] = path_len;
+  i += writePath(&dest[i], path, path_len);
+  if (stn_len > 0) {
+    memcpy(&dest[i], stn, stn_len); i += stn_len;
+  } else {
+    dest[i++] = 0;   // empty STN block: rejected by every receiver
+  }
+  memcpy(&dest[i], payload, payload_len); i += payload_len;
+  return (uint8_t) i;
+}
+
+// reads and checks one callsign block (STN or OP): length 3..12, A-Z 0-9 '/', ITU structure (spec 1.2, 3.4)
+static size_t readHamCallBlock(const uint8_t* src, size_t avail) {
+  ham::Callsign cs;
+  size_t n = ham::decodeBlock(src, avail, cs);
+  if (n == 0 || !ham::isValidItu(cs.call)) return 0;
+  return n;
+}
+
+bool Packet::readFrom(const uint8_t src[], uint8_t len) {
+  int i = 0;
+  if (len < 1) return false;
+  header = src[i++];
+  if (getPayloadVer() != HAM_PAYLOAD_VER) return false;
+  if (!isHamPayloadType(getPayloadType())) return false;
+
+  if (hasTransportCodes()) {
+    if (i + 4 > len) return false;
+    memcpy(&transport_codes[0], &src[i], 2); i += 2;
+    memcpy(&transport_codes[1], &src[i], 2); i += 2;
+  } else {
+    transport_codes[0] = transport_codes[1] = 0;
+  }
+
+  if (i + 1 > len) return false;
+  path_len = src[i++];
+  if (!isValidPathLen(path_len)) return false;
+  uint8_t bl = getPathByteLen();
+  if (i + bl > len) return false;
+  memcpy(path, &src[i], bl); i += bl;
+
+  size_t n = readHamCallBlock(&src[i], len - i);
+  if (n == 0) return false;   // STN missing, invalid or truncated
+  memcpy(stn, &src[i], n); stn_len = (uint8_t) n; i += n;
+
+  if (i >= len) return false;   // no payload
+  payload_len = len - i;
+  if (payload_len > MAX_PACKET_PAYLOAD) return false;
+  if (readHamCallBlock(&src[i], payload_len) == 0) return false;   // OP missing, invalid or truncated
+  memcpy(payload, &src[i], payload_len);
+  return true;
+}
+#else
 uint8_t Packet::writeTo(uint8_t dest[]) const {
   uint8_t i = 0;
   dest[i++] = header;
@@ -83,5 +162,7 @@ bool Packet::readFrom(const uint8_t src[], uint8_t len) {
   memcpy(payload, &src[i], payload_len); //i += payload_len;
   return true;   // success
 }
+
+#endif
 
 }

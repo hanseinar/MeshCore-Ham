@@ -106,7 +106,11 @@ void Dispatcher::loop() {
       }
 
       _radio->onSendFinished();
+      #ifdef HAM_MODE
+      logTx(outbound, outbound->getRawLength());
+#else
       logTx(outbound, 2 + outbound->getPathByteLen() + outbound->payload_len);
+#endif
       if (outbound->isRouteFlood()) {
         n_sent_flood++;
       } else {
@@ -118,7 +122,11 @@ void Dispatcher::loop() {
       MESH_DEBUG_PRINTLN("%s Dispatcher::loop(): WARNING: outbound packed send timed out!", getLogDateTime());
 
       _radio->onSendFinished();
+      #ifdef HAM_MODE
+      logTxFail(outbound, outbound->getRawLength());
+#else
       logTxFail(outbound, 2 + outbound->getPathByteLen() + outbound->payload_len);
+#endif
 
       releasePacket(outbound);  // return to pool
       outbound = NULL;
@@ -146,6 +154,25 @@ void Dispatcher::loop() {
   checkSend();
 }
 
+#ifdef HAM_MODE
+bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
+  if (len <= 0 || len > MAX_TRANS_UNIT) return false;
+  return pkt->readFrom(raw, (uint8_t) len);   // amateur mode receive filter (spec 1.5)
+}
+
+bool Dispatcher::setHamStation(const ham::Callsign& cs) {
+  ham_stn_len = 0;
+  if (!ham::isValidItu(cs.call)) return false;
+  size_t n = ham::encodeBlock(cs, ham_stn, sizeof(ham_stn));
+  ham_stn_len = (uint8_t) n;
+  return n > 0;
+}
+
+bool Dispatcher::hamFitsFrame(const Packet* pkt, int extra_path_bytes) const {
+  if (ham_stn_len == 0) return false;
+  return pkt->getFrameLengthWith(ham_stn_len) + extra_path_bytes <= MAX_TRANS_UNIT;
+}
+#else
 bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
   int i = 0;
 
@@ -188,6 +215,8 @@ bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
   return true;  // success
 }
 
+#endif
+
 void Dispatcher::checkRecv() {
   Packet* pkt;
   float score;
@@ -208,6 +237,9 @@ void Dispatcher::checkRecv() {
           air_time = _radio->getEstAirtimeFor(len);
           rx_air_time += air_time;
         } else {
+        #ifdef HAM_MODE
+          n_ham_rx_rejected++;
+        #endif
           _mgr->free(pkt);  // put back into pool
           pkt = NULL;
         }
@@ -308,7 +340,32 @@ void Dispatcher::checkSend() {
   if (outbound) {
     int len = 0;
     uint8_t raw[MAX_TRANS_UNIT];
-
+#ifdef HAM_MODE
+    // Every frame we transmit carries our own STN, whether we made the packet or forward it (spec 1.5).
+    bool ok = false;
+    if (ham_stn_len == 0) {
+      MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): no callsign, packet dropped", getLogDateTime());
+      n_ham_tx_no_stn++;
+    } else if (outbound->getFrameLengthWith(ham_stn_len) > MAX_TRANS_UNIT) {
+      MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): frame too long with STN, len=%d", getLogDateTime(), outbound->getFrameLengthWith(ham_stn_len));
+      n_ham_tx_too_long++;
+    } else {
+      memcpy(outbound->stn, ham_stn, ham_stn_len);
+      outbound->stn_len = ham_stn_len;
+      len = outbound->writeTo(raw);
+      Packet check;   // last guard: what we send must pass our own receive filter (VER_4, type, STN, OP)
+      if (len > 0 && check.readFrom(raw, (uint8_t) len)) {
+        ok = true;
+      } else {
+        MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): frame fails ham receive filter, dropped", getLogDateTime());
+        n_ham_tx_invalid++;
+      }
+    }
+    if (!ok) {
+      _mgr->free(outbound);
+      outbound = NULL;
+    } else {
+#else
     raw[len++] = outbound->header;
     if (outbound->hasTransportCodes()) {
       memcpy(&raw[len], &outbound->transport_codes[0], 2); len += 2;
@@ -323,6 +380,7 @@ void Dispatcher::checkSend() {
       outbound = NULL;
     } else {
       memcpy(&raw[len], outbound->payload, outbound->payload_len); len += outbound->payload_len;
+#endif
 
       uint32_t max_airtime = _radio->getEstAirtimeFor(len)*3/2;
       outbound_start = _ms->getMillis();
