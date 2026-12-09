@@ -5,6 +5,8 @@ Alt som ligger på kortet fra før (Meshtastic, vanlig MeshCore, innstillinger, 
 
 ## 1. Filer
 
+Last ned fra **https://github.com/hanseinar/MeshCore-Ham/releases/tag/ham-beta** (ingen innlogging). Siden har alltid siste testversjon.
+
 Legg firmwarefila i `C:\mc433`. Bruk fila som slutter på **`-merged.bin`** (bootloader, partisjoner og firmware i én fil).
 
 | Kort | Bruk | Fil (navnet starter med) |

@@ -78,3 +78,38 @@ jobs:
           python3 -m pip install cryptography==50.0.1
           python3 tools/ham-decoder/gen_vectors.py --check
           python3 -m unittest -v tools/ham-decoder/test_decoder.py
+
+  # Rolling beta pre-release (decided by Hans Einar 2026-12-09): after every push to 'ham'
+  # where all jobs are green, the pre-release 'ham-beta' is replaced with the new files.
+  # Download without login: https://github.com/hanseinar/MeshCore-Ham/releases/tag/ham-beta
+  beta-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ham'
+    needs: [unit-tests-cmake, upstream-tests-pio, firmware-ham, decoder-python]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: ham-beta-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect firmware files
+        run: |
+          mkdir -p release
+          find artifacts -type f \( -name '*.bin' -o -name '*.uf2' -o -name '*.zip' \) -exec cp {} release/ \;
+          n=$(ls release | wc -l)
+          echo "files: $n"; ls -l release
+          if [ "$n" -lt 7 ]; then echo "too few firmware files"; exit 1; fi
+          (cd release && sha256sum * > SHA256SUMS.txt)
+      - name: Replace pre-release ham-beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ham-beta -R "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create ham-beta release/* -R "$GITHUB_REPOSITORY" --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "MeshCore-Ham beta ${GITHUB_SHA::7} (bench test only)" \
+            --notes-file docs/ham/beta-release-notes.md
